@@ -1,0 +1,9 @@
+# api (경량) — PRD 14장
+fastapi
+uvicorn[standard]
+sqlalchemy
+psycopg[binary]
+celery
+redis
+pydantic
+python-multipart

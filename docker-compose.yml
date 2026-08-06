@@ -1,0 +1,100 @@
+# meetingNote — 회의록 자동화 (PRD 13.2)
+#
+# 자원 불변식 (위반 시 사내 RAG 스택이 멈춘다):
+#   - 호스트 포트는 caddy 의 5150(HTTPS)·5151(CA 배포)만. web/api/db/valkey 는 노출하지 않는다.
+#   - GPU 예약(deploy.resources.reservations.devices, runtime: nvidia)을 넣지 않는다. 전사·화자분리는 CPU 고정.
+#   - ollama 서비스와 ollama-data 볼륨은 의도적으로 없다. 호스트 인스턴스(:11434)의 러너를 공유한다.
+name: meetingnote
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    ports:
+      - "5150:5150"        # HTTPS 단일 진입점
+      - "5151:5151"        # CA 인증서 배포(/ca.crt)만
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    environment:
+      BASIC_AUTH_USER: ${BASIC_AUTH_USER:-team}
+      BASIC_AUTH_HASH: ${BASIC_AUTH_HASH}
+    depends_on: [web, api]
+
+  db:
+    image: pgvector/pgvector:pg16          # 기존 이미지 재사용 (pull 0), Phase 3 대비
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-app}
+      POSTGRES_DB: ${POSTGRES_DB:-notes}
+    volumes: [pg-data:/var/lib/postgresql/data]
+    healthcheck:
+      # PRD 13.2 는 `pg_isready -U $POSTGRES_USER` 였다. -d 없이는 유저명과 같은 이름의
+      # DB("app")를 찾아 5초마다 `FATAL: database "app" does not exist` 를 남긴다.
+      # healthy 판정 자체는 되지만 로그 소음이 이후 단계의 실제 오류를 덮으므로 -d 를 붙였다.
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-app} -d ${POSTGRES_DB:-notes}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  valkey:
+    image: valkey/valkey:8
+    volumes: [valkey-data:/data]
+
+  api:
+    build: { context: ./api, dockerfile: Dockerfile }
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db:5432/${POSTGRES_DB:-notes}
+      REDIS_URL: redis://valkey:6379/0
+      AUDIO_DIR: /data/audio
+      AUDIO_RETENTION_DAYS: ${AUDIO_RETENTION_DAYS:-7}
+    volumes: [audio-data:/data/audio]
+    # 호스트 포트 노출 없음. 개발 중 직접 호출이 필요하면 아래를 켠다(외부 접근 불가):
+    # ports: ["127.0.0.1:8100:8000"]
+    depends_on:
+      db: { condition: service_healthy }
+      valkey: { condition: service_started }
+
+  worker:
+    build: { context: ./api, dockerfile: Dockerfile.worker }
+    command: >
+      celery -A worker.tasks worker -B --loglevel=info --concurrency=1
+    extra_hosts:
+      - "host.docker.internal:host-gateway"       # 컨테이너 → 호스트 Ollama
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db:5432/${POSTGRES_DB:-notes}
+      REDIS_URL: redis://valkey:6379/0
+      OLLAMA_URL: http://host.docker.internal:11434
+      AUDIO_DIR: /data/audio
+      WHISPER_MODEL: ${WHISPER_MODEL:-large-v3}
+      LLM_MODEL: ${LLM_MODEL:-qwen3.6:27b-wiki}   # RAG와 러너 공유 (num_ctx 지정 금지)
+      DEVICE: cpu
+      COMPUTE_TYPE: int8
+      CPU_THREADS: ${CPU_THREADS:-8}
+      BEAM_SIZE: ${BEAM_SIZE:-5}
+      DIARIZATION: ${DIARIZATION:-speechbrain}    # speechbrain | pyannote | none
+      HF_TOKEN: ${HF_TOKEN:-}                     # 있으면 pyannote 3.1로 승격
+      AUDIO_RETENTION_DAYS: ${AUDIO_RETENTION_DAYS:-7}
+    volumes:
+      - audio-data:/data/audio
+      - hf-cache:/root/.cache/huggingface
+      - model-cache:/root/.cache/torch
+    depends_on:
+      db: { condition: service_healthy }
+      valkey: { condition: service_started }
+
+  web:
+    build: { context: ./web, dockerfile: Dockerfile }
+    environment:
+      NEXT_PUBLIC_API_BASE: /api                  # 동일 오리진 → CORS 불필요
+    # 호스트 포트 노출 없음 (Caddy 뒤에만 존재)
+    depends_on: [api]
+
+volumes:
+  pg-data: {}
+  valkey-data: {}
+  audio-data: {}
+  hf-cache: {}
+  model-cache: {}
+  caddy-data: {}
+  caddy-config: {}

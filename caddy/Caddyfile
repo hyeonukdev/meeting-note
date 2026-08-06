@@ -1,0 +1,43 @@
+# PRD 13.3 그대로. 단 Caddy v2.11 의 Caddyfile 파서는 `{` 와 같은 줄에 내용을 두는
+# 한 줄 블록을 허용하지 않으므로(`Unexpected next token after '{' on same line`)
+# request_body / handle 블록만 여러 줄로 펼쳤다. 지시어와 의미는 PRD 와 동일하다.
+
+{
+    auto_https disable_redirects
+
+    # IP 접속에는 SNI 가 오지 않는다(RFC 6066 이 IP 리터럴을 SNI 에 금지).
+    # SNI 가 비면 Caddy 는 연결의 local address 로 인증서를 찾는데, 컨테이너 안에서는
+    # 그것이 172.x 의 컨테이너 IP 라서 매칭에 실패하고 TLS internal error 로 끊긴다.
+    # 브라우저도 동일하게 SNI 를 보내지 않으므로 이 한 줄이 없으면 접속 자체가 안 된다.
+    default_sni 192.168.50.132
+}
+
+# 앱 — HTTPS 단일 진입점 (마이크 권한을 위한 secure context)
+https://192.168.50.132:5150 {
+    tls internal                      # Caddy 내부 CA가 IP SAN 인증서 발급
+    basic_auth {
+        {$BASIC_AUTH_USER} {$BASIC_AUTH_HASH}
+    }
+    request_body {
+        max_size 300MB
+    }
+
+    handle /api/* {
+        reverse_proxy api:8000
+    }
+    handle {
+        reverse_proxy web:3000
+    }
+}
+
+# CA 인증서 배포 전용 (평문 HTTP — 신뢰 설치 전에는 HTTPS로 받을 수 없으므로)
+http://192.168.50.132:5151 {
+    handle /ca.crt {
+        root * /data/caddy/pki/authorities/local
+        rewrite * /root.crt
+        file_server
+    }
+    handle {
+        respond "meeting-notes CA: GET /ca.crt" 200
+    }
+}

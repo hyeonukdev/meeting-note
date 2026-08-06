@@ -1,0 +1,12 @@
+# worker (CPU 전용) — PRD 14장
+# torch / torchaudio 는 Dockerfile.worker 에서 CPU 전용 인덱스로 먼저 설치한다.
+sqlalchemy
+psycopg[binary]
+celery
+redis
+requests
+faster-whisper
+speechbrain
+scikit-learn
+soundfile
+# pyannote.audio  ← HF_TOKEN 승격 경로용(10단계). 게이트 모델이므로 기본 설치하지 않는다.

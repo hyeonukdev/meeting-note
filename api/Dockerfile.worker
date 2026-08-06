@@ -1,0 +1,10 @@
+FROM python:3.11-slim
+WORKDIR /srv
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+# CPU 전용 torch — GPU 휠(2GB+)을 받지 않는다
+RUN pip install --no-cache-dir torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+COPY requirements-worker.txt .
+RUN pip install --no-cache-dir -r requirements-worker.txt
+COPY app ./app
+COPY worker ./worker
