@@ -16,3 +16,6 @@ tests/fixtures/*.mp3
 
 # 비밀값
 .env
+
+# Claude Code 임시 파일
+.claude/settings.local.json.tmp.*
