@@ -1,24 +1,12 @@
 'use client';
 
-// 파일 업로드 + 목록 + 상태 폴링 (2단계).
+// 파일 업로드 + 목록 + 상태 폴링 (2단계) + 상세 링크 (4단계).
 // 녹음 버튼(MediaRecorder + IndexedDB + 60분 자동 종료)은 6단계에서 업로드 카드 위에 붙는다.
-// 상세 링크는 상세 화면이 생기는 4단계에 걸린다 — 지금 걸면 404 로 간다.
 
+import Link from 'next/link';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import { LIST_POLL_MS, isActive, listMeetings, uploadMeeting } from '../lib/api';
-
-// 서버 상태값(PRD 6.2)의 한국어 라벨.
-const STATUS_LABEL = {
-  QUEUED: '대기 중',
-  NORMALIZING: '변환 중',
-  TRANSCRIBING: '전사 중',
-  DIARIZING: '화자 분리 중',
-  TRANSCRIBED: '전사 완료',
-  SUMMARIZING: '요약 중',
-  DONE: '완료',
-  FAILED: '실패',
-};
+import { LIST_POLL_MS, STATUS_LABEL, isActive, listMeetings, uploadMeeting } from '../lib/api';
 
 // 배지 색 그룹. 상태마다 색을 만들지 않고 4가지로 묶는다.
 function badgeKind(status) {
@@ -30,7 +18,15 @@ function badgeKind(status) {
 
 // 진행률 막대를 그릴 상태. 숫자만으로는 "값이 오르고 있다"가 잘 읽히지 않는다 —
 // 전사는 최장 80분이고, 그 사이 화면이 살아 있음을 보여 주는 것이 진행률의 목적이다(PRD D10).
-const PROGRESS_BAR_STATUSES = ['NORMALIZING', 'TRANSCRIBING', 'DIARIZING'];
+// TRANSCRIBED·SUMMARIZING 도 포함한다: TRANSCRIBED 는 종단 상태가 아니라 요약으로 넘어가는
+// 통과 지점이고(PRD 6.2), 요약 중 막대가 사라지면 사용자에게는 처리가 멈춘 것처럼 보인다.
+const PROGRESS_BAR_STATUSES = [
+  'NORMALIZING',
+  'TRANSCRIBING',
+  'DIARIZING',
+  'TRANSCRIBED',
+  'SUMMARIZING',
+];
 
 /** 목록에 한 줄로 보여줄 진행 상황 (PRD 6.2·6.3). */
 function progressText(m) {
@@ -40,8 +36,8 @@ function progressText(m) {
   if (m.status === 'SUMMARIZING' && m.chunk_total) {
     return `청크 ${m.chunk_done ?? 0}/${m.chunk_total}`;
   }
-  if (PROGRESS_BAR_STATUSES.includes(m.status) || m.status === 'TRANSCRIBED') {
-    // TRANSCRIBED 는 전사 진행률 100% 다. 4단계에서 요약(청크 k/m)으로 이어진다.
+  if (PROGRESS_BAR_STATUSES.includes(m.status)) {
+    // TRANSCRIBED 는 전사 진행률 100% 이며 곧 요약(청크 k/m)으로 이어진다.
     return `${m.progress_pct ?? 0}%`;
   }
   return '';
@@ -188,7 +184,11 @@ export default function Home() {
           {meetings.map((m) => (
             <li key={m.id} className="meeting-row">
               <div className="meeting-main">
-                <span className="meeting-title">{m.title || `회의 #${m.id}`}</span>
+                {/* 상세 화면(4단계)으로 이동. 처리 중에도 열린다 — 요약이 붙을 자리가
+                    비어 있을 뿐이고, 상세에서 2초 폴링으로 진행 상황을 본다(PRD 6.3). */}
+                <Link href={`/meetings/${m.id}`} className="meeting-title">
+                  {m.title || `회의 #${m.id}`}
+                </Link>
                 <span className="meeting-meta">{formatDateTime(m.created_at)}</span>
               </div>
               <div className="meeting-state">

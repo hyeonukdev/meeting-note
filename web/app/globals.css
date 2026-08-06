@@ -213,6 +213,17 @@ a {
   overflow-wrap: anywhere;
 }
 
+/* 제목은 4단계부터 상세로 가는 링크다. 링크지만 목록에서 파랗게 튀면 상태 배지보다
+   먼저 눈에 들어와 우선순위가 뒤집힌다 — hover 에서만 링크임을 드러낸다. */
+a.meeting-title {
+  color: var(--text);
+}
+
+a.meeting-title:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
 .meeting-meta {
   font-size: 12px;
   color: var(--text-faint);
@@ -268,4 +279,162 @@ a {
 .progress-row {
   flex-basis: 100%;
   margin-top: 4px;
+}
+
+/* ── 상세 화면 (4단계) ─────────────────────────────────────────────────────
+   목록과 같은 .card / .badge / .progress 를 재사용하고, 상세에만 있는 것(메타 정의목록,
+   논의 목록, 액션아이템 표, 전사본)만 여기 추가한다. */
+
+.back-link {
+  margin: 0 0 16px;
+  font-size: 13px;
+}
+
+.detail-title {
+  margin: 0 0 12px;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+
+.detail-state {
+  margin-bottom: 4px;
+}
+
+/* 메타 정보(회의일·길이·모델). 라벨과 값을 2열로 세운다. */
+.kv {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 16px;
+  margin: 16px 0 0;
+  font-size: 13px;
+}
+
+.kv dt {
+  color: var(--text-faint);
+}
+
+.kv dd {
+  margin: 0;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+
+/* 핵심 요약 본문. 마크다운은 최소 렌더러가 불릿/문단으로만 그린다. */
+.summary-body p {
+  margin: 0 0 10px;
+}
+
+.summary-body ul,
+.bullet-list {
+  margin: 0 0 10px;
+  padding-left: 20px;
+}
+
+.summary-body li,
+.bullet-list li {
+  margin-bottom: 6px;
+}
+
+.summary-body > :last-child,
+.bullet-list {
+  margin-bottom: 0;
+}
+
+.discussion-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.discussion-list > li {
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+}
+
+.discussion-list > li:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.discussion-topic {
+  margin: 0 0 4px;
+  font-weight: 600;
+}
+
+.discussion-detail {
+  margin: 0;
+  color: var(--text-dim);
+}
+
+.action-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+.action-table th,
+.action-table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.action-table th {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-faint);
+}
+
+.action-table td:nth-child(2),
+.action-table td:nth-child(3),
+.action-table th:nth-child(2),
+.action-table th:nth-child(3) {
+  width: 22%;
+  white-space: nowrap;
+}
+
+.action-table tr:last-child td {
+  border-bottom: 0;
+}
+
+/* 전사본. 90분 회의면 수백 줄이라 카드 안에서 따로 스크롤한다 — 페이지 전체가
+   전사본 길이에 끌려가면 요약을 다시 보려고 매번 위로 올려야 한다. */
+.transcript {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 440px;
+  overflow-y: auto;
+  font-size: 14px;
+}
+
+.transcript > li {
+  display: flex;
+  gap: 12px;
+  padding: 3px 0;
+}
+
+.seg-time {
+  flex: none;
+  color: var(--text-faint);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  padding-top: 2px;
+}
+
+.seg-text {
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+
+.transcript-plain {
+  margin: 0;
+  max-height: 440px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  color: var(--text-dim);
+  font-size: 14px;
 }

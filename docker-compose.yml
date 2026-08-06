@@ -68,6 +68,7 @@ services:
       AUDIO_DIR: /data/audio
       WHISPER_MODEL: ${WHISPER_MODEL:-large-v3}
       LLM_MODEL: ${LLM_MODEL:-qwen3.6:27b-wiki}   # RAG와 러너 공유 (num_ctx 지정 금지)
+      LLM_TIMEOUT_SEC: ${LLM_TIMEOUT_SEC:-900}    # 요약 1청크 읽기 상한. concurrency=1 폐색 방지
       DEVICE: cpu
       COMPUTE_TYPE: int8
       CPU_THREADS: ${CPU_THREADS:-8}

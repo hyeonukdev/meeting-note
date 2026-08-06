@@ -8,11 +8,18 @@
 # Claude Code local overrides
 .claude/settings.local.json
 
-# 실제 회의 녹음 샘플 — 사내 대화가 들어 있으므로 절대 커밋하지 않는다
-tests/fixtures/*.webm
-tests/fixtures/*.wav
-tests/fixtures/*.m4a
-tests/fixtures/*.mp3
+# 오디오는 위치를 불문하고 커밋하지 않는다.
+# 사내 대화가 들어 있을 수 있고, 벤치 샘플은 언제든 재생성할 수 있다.
+#
+# 경로를 tests/fixtures/ 로만 한정했던 탓에 3단계에서 저장소 루트에 만든
+# bench-60m.webm(15.1MB)이 커밋 5d82a09 에 들어갔다(4단계 preflight 발견,
+# 커밋 amend 로 제거 → 194d0d8). 그래서 아래는 경로를 한정하지 않는다.
+*.webm
+*.wav
+*.m4a
+*.mp3
+*.ogg
+*.opus
 
 # 비밀값
 .env

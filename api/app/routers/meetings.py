@@ -1,15 +1,17 @@
-"""회의 엔드포인트 — PRD 12장 중 2단계 3개.
+"""회의 엔드포인트 — PRD 12장 중 2·4단계 5개.
 
-  POST /api/meetings                 업로드 → 레코드 생성 + 오디오 저장 + 큐잉 → 202
-  GET  /api/meetings?limit&cursor    목록 (keyset 페이지네이션)
-  GET  /api/meetings/{id}/status     경량 폴링
+  POST  /api/meetings                 업로드 → 레코드 생성 + 오디오 저장 + 큐잉 → 202
+  GET   /api/meetings?limit&cursor    목록 (keyset 페이지네이션)
+  GET   /api/meetings/{id}/status     경량 폴링
+  GET   /api/meetings/{id}            상세 (요약 + 전사 + 액션아이템)      ← 4단계
+  PATCH /api/meetings/{id}            제목·요약·액션아이템 수정(edited=true) ← 4단계
 
 이 모듈에 인증 코드는 없다. Caddy Basic Auth 가 전담한다(PRD 12장). 동일 오리진이라
 CORS 설정도 없다. 요약 LLM 호출은 워커만 한다 — api 는 Ollama 를 아예 부르지 않는다.
 
 나머지 엔드포인트는 화면과 데이터가 생기는 단계에 함께 붙인다:
-  4단계 GET /{id} (상세)   5단계 PUT /{id}/tags
-  7단계 PATCH /{id}, POST /{id}/resummarize|reprocess|review, DELETE /{id}[/audio]
+  5단계 PUT /{id}/tags
+  7단계 POST /{id}/resummarize|reprocess|review, DELETE /{id}[/audio]
 """
 
 from __future__ import annotations
@@ -22,14 +24,32 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
-from sqlalchemy import func, select, tuple_
+from sqlalchemy import delete, func, select, tuple_
 from sqlalchemy.orm import Session
 
 from app.celery_app import PROCESS_MEETING_TASK, celery_app
 from app.config import AUDIO_DIR, AUDIO_RETENTION_DAYS, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB
 from app.db import get_session
-from app.models import STATUS_FAILED, STATUS_QUEUED, Meeting, today_kst
-from app.schemas import MeetingCreated, MeetingListItem, MeetingListPage, MeetingStatus
+from app.models import (
+    STATUS_FAILED,
+    STATUS_QUEUED,
+    ActionItem,
+    Meeting,
+    Summary,
+    Transcript,
+    today_kst,
+)
+from app.schemas import (
+    ActionItemOut,
+    MeetingCreated,
+    MeetingDetail,
+    MeetingListItem,
+    MeetingListPage,
+    MeetingPatch,
+    MeetingStatus,
+    SummaryOut,
+    TranscriptOut,
+)
 
 log = logging.getLogger("meetingnote.api.meetings")
 
@@ -91,6 +111,95 @@ def _list_item(meeting: Meeting, queue_pos: dict[int, int]) -> MeetingListItem:
         queue_pos=queue_pos.get(meeting.id),
         error=meeting.error,
         created_at=meeting.created_at,
+    )
+
+
+def _queue_pos_of(session: Session, meeting: Meeting) -> int | None:
+    """단건 조회용 대기열 순번. QUEUED 가 아니면 None (PRD 6.4).
+
+    행 값 비교((a,b) < (x,y))는 PostgreSQL 이 지원한다 — created_at 이 같은 시각일 때
+    id 로 결정론적 순서를 보장하기 위해 두 컬럼을 함께 비교한다.
+    """
+    if meeting.status != STATUS_QUEUED:
+        return None
+    ahead = session.scalar(
+        select(func.count())
+        .select_from(Meeting)
+        .where(
+            Meeting.status == STATUS_QUEUED,
+            tuple_(Meeting.created_at, Meeting.id)
+            < tuple_(meeting.created_at, meeting.id),
+        )
+    )
+    return (ahead or 0) + 1
+
+
+def _detail(session: Session, meeting: Meeting) -> MeetingDetail:
+    """상세 응답 조립. 요약·전사가 없으면(처리 중이면) 해당 필드는 null 이다."""
+    summary = session.scalar(select(Summary).where(Summary.meeting_id == meeting.id))
+    transcript = session.scalar(
+        select(Transcript).where(Transcript.meeting_id == meeting.id)
+    )
+    items = (
+        session.execute(
+            select(ActionItem)
+            .where(ActionItem.meeting_id == meeting.id)
+            .order_by(ActionItem.id)
+        )
+        .scalars()
+        .all()
+    )
+
+    return MeetingDetail(
+        id=meeting.id,
+        title=meeting.title,
+        meeting_date=meeting.meeting_date,
+        status=meeting.status,
+        progress_pct=meeting.progress_pct,
+        eta_sec=meeting.eta_sec,
+        chunk_done=meeting.chunk_done,
+        chunk_total=meeting.chunk_total,
+        duration_sec=meeting.duration_sec,
+        queue_pos=_queue_pos_of(session, meeting),
+        error=meeting.error,
+        reviewed=meeting.reviewed,
+        stt_model=meeting.stt_model,
+        llm_model=meeting.llm_model,
+        proc_sec=meeting.proc_sec,
+        created_at=meeting.created_at,
+        updated_at=meeting.updated_at,
+        summary=(
+            SummaryOut(
+                summary_md=summary.summary_md,
+                discussion=summary.discussion or [],
+                decisions=summary.decisions or [],
+                next_agenda=summary.next_agenda or [],
+                project_notes=summary.project_notes or [],
+                edited=summary.edited,
+                updated_at=summary.updated_at,
+            )
+            if summary is not None
+            else None
+        ),
+        transcript=(
+            TranscriptOut(
+                full_text=transcript.full_text,
+                segments=transcript.segments or [],
+            )
+            if transcript is not None
+            else None
+        ),
+        action_items=[
+            ActionItemOut(
+                id=item.id,
+                content=item.content,
+                owner=item.owner,
+                due_date=item.due_date,
+                done=item.done,
+                source=item.source,
+            )
+            for item in items
+        ],
     )
 
 
@@ -271,22 +380,6 @@ def get_meeting_status(
     if meeting is None:
         raise HTTPException(status_code=404, detail="회의를 찾을 수 없습니다.")
 
-    queue_pos: int | None = None
-    if meeting.status == STATUS_QUEUED:
-        # 단건 조회이므로 전체 목록을 만들지 않고 앞선 QUEUED 수만 센다.
-        # 행 값 비교((a,b) < (x,y))는 PostgreSQL 이 지원한다 — created_at 동시각일 때
-        # id 로 결정론적 순서를 보장하기 위해 두 컬럼을 함께 비교한다.
-        ahead = session.scalar(
-            select(func.count())
-            .select_from(Meeting)
-            .where(
-                Meeting.status == STATUS_QUEUED,
-                tuple_(Meeting.created_at, Meeting.id)
-                < tuple_(meeting.created_at, meeting.id),
-            )
-        )
-        queue_pos = (ahead or 0) + 1
-
     return MeetingStatus(
         id=meeting.id,
         status=meeting.status,
@@ -294,6 +387,95 @@ def get_meeting_status(
         eta_sec=meeting.eta_sec,
         chunk_done=meeting.chunk_done,
         chunk_total=meeting.chunk_total,
-        queue_pos=queue_pos,
+        # 단건 조회이므로 전체 목록을 만들지 않고 앞선 QUEUED 수만 센다.
+        queue_pos=_queue_pos_of(session, meeting),
         error=meeting.error,
     )
+
+
+@router.get("/{meeting_id}", response_model=MeetingDetail)
+def get_meeting(
+    meeting_id: int, session: Session = Depends(get_session)
+) -> MeetingDetail:
+    """상세 — 요약 + 전사 + 액션아이템 (PRD 12장).
+
+    처리 중에도 200 을 준다(요약·전사가 null). 상세 화면은 이 응답을 한 번 받고, 이후
+    2초 폴링은 경량 `/status` 만 쓴다 — 전사본을 2초마다 다시 내리지 않기 위한 분리다.
+    """
+    meeting = session.get(Meeting, meeting_id)
+    if meeting is None:
+        raise HTTPException(status_code=404, detail="회의를 찾을 수 없습니다.")
+    return _detail(session, meeting)
+
+
+@router.patch("/{meeting_id}", response_model=MeetingDetail)
+def patch_meeting(
+    meeting_id: int,
+    patch: MeetingPatch,
+    session: Session = Depends(get_session),
+) -> MeetingDetail:
+    """제목·요약·액션아이템 수정 (PRD 12장). 요약을 손대면 `edited=true`.
+
+    액션아이템은 **전체 교체**다(`source='human'`). 사람이 손댄 목록은 재요약이
+    `source='llm'` 행만 지우므로 그대로 살아남는다(worker/tasks.py `_store_summary`).
+    """
+    meeting = session.get(Meeting, meeting_id)
+    if meeting is None:
+        raise HTTPException(status_code=404, detail="회의를 찾을 수 없습니다.")
+
+    if patch.title is not None:
+        title = patch.title.strip()
+        if not title:
+            raise HTTPException(status_code=400, detail="제목은 비울 수 없습니다.")
+        meeting.title = title
+
+    if patch.summary is not None:
+        row = session.scalar(select(Summary).where(Summary.meeting_id == meeting.id))
+        if row is None:
+            # 요약이 아직 없는 회의(처리 중·실패)에도 사람이 직접 쓸 수 있게 만든다.
+            row = Summary(meeting_id=meeting.id)
+            session.add(row)
+        data = patch.summary
+        if data.summary_md is not None:
+            row.summary_md = data.summary_md
+        if data.discussion is not None:
+            row.discussion = [item.model_dump() for item in data.discussion]
+        if data.decisions is not None:
+            row.decisions = data.decisions
+        if data.next_agenda is not None:
+            row.next_agenda = data.next_agenda
+        if data.project_notes is not None:
+            row.project_notes = data.project_notes
+        row.edited = True
+
+    if patch.action_items is not None:
+        session.execute(delete(ActionItem).where(ActionItem.meeting_id == meeting.id))
+        for item in patch.action_items:
+            content = item.content.strip()
+            if not content:
+                continue
+            session.add(
+                ActionItem(
+                    meeting_id=meeting.id,
+                    content=content,
+                    owner=(item.owner or "").strip() or None,
+                    due_date=(item.due_date or "").strip() or None,
+                    done=item.done,
+                    source="human",
+                )
+            )
+        # 액션아이템만 고친 경우에도 "사람이 손댔다"를 남긴다 — 재요약 경고의 근거다.
+        row = session.scalar(select(Summary).where(Summary.meeting_id == meeting.id))
+        if row is not None:
+            row.edited = True
+
+    session.commit()
+    log.info(
+        "회의 수정 meeting_id=%s title=%s summary=%s action_items=%s",
+        meeting.id,
+        patch.title is not None,
+        patch.summary is not None,
+        len(patch.action_items) if patch.action_items is not None else None,
+    )
+    session.refresh(meeting)
+    return _detail(session, meeting)

@@ -12,6 +12,19 @@ export const DETAIL_POLL_MS = 2000;
 // 폴링을 멈춰도 되는 상태 (PRD 6.2·6.3). 서버 app/models.py 의 TERMINAL_STATUSES 와 같다.
 const TERMINAL_STATUSES = ['DONE', 'FAILED'];
 
+// 서버 상태값(PRD 6.2)의 한국어 라벨. 목록과 상세가 같은 말을 써야 하므로 화면마다
+// 두지 않고 서버 계약이 모여 있는 이 모듈에 둔다.
+export const STATUS_LABEL = {
+  QUEUED: '대기 중',
+  NORMALIZING: '변환 중',
+  TRANSCRIBING: '전사 중',
+  DIARIZING: '화자 분리 중',
+  TRANSCRIBED: '전사 완료',
+  SUMMARIZING: '요약 중',
+  DONE: '완료',
+  FAILED: '실패',
+};
+
 export function isTerminal(status) {
   return TERMINAL_STATUSES.includes(status);
 }
@@ -39,6 +52,16 @@ async function errorMessage(res) {
 
 async function getJson(path) {
   const res = await fetch(`${API_BASE}${path}`, { cache: 'no-store' });
+  if (!res.ok) throw new Error(await errorMessage(res));
+  return res.json();
+}
+
+async function sendJson(path, method, body) {
+  const res = await fetch(`${API_BASE}${path}`, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
   if (!res.ok) throw new Error(await errorMessage(res));
   return res.json();
 }
@@ -113,4 +136,25 @@ export function listMeetings({ limit = 20, cursor } = {}) {
  */
 export function fetchMeetingStatus(id) {
   return getJson(`/meetings/${id}/status`);
+}
+
+/**
+ * 상세 → {..., summary, transcript, action_items}
+ *
+ * 전사본이 수백 KB 라 2초 폴링에 쓰지 않는다. 상세 화면은 이것을 처음 한 번,
+ * 그리고 상태가 DONE/FAILED 로 바뀐 순간에 한 번 더 부른다.
+ */
+export function fetchMeeting(id) {
+  return getJson(`/meetings/${id}`);
+}
+
+/**
+ * 제목·요약·액션아이템 수정 → 갱신된 상세 (`edited=true`).
+ *
+ * @param {number} id
+ * @param {{title?: string, summary?: object, action_items?: Array}} patch
+ *   준 필드만 덮는다. `action_items` 는 전체 교체이며 `source='human'` 으로 기록된다.
+ */
+export function patchMeeting(id, patch) {
+  return sendJson(`/meetings/${id}`, 'PATCH', patch);
 }

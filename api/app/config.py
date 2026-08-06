@@ -63,6 +63,13 @@ AUDIO_DIR = os.environ.get("AUDIO_DIR", "/data/audio")
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://host.docker.internal:11434")
 LLM_MODEL = os.environ.get("LLM_MODEL", "qwen3.6:27b-wiki")
 
+# 요약 호출 1회(청크 1개)의 읽기 타임아웃(초). **반드시 유한해야 한다** — 워커가
+# `--concurrency=1` 이라 Ollama 응답을 무한정 기다리면 뒤에 쌓인 회의가 전부 멈춘다.
+# 900초는 러너 콜드 로드(실측 약 5초) + 8192 컨텍스트 생성에 충분하고, 사내 RAG 와
+# 러너를 공유해 요청이 대기하는 경우까지 흡수한다. 청크 20개 상한과 곱해도 최악 5시간이라
+# 전사(45~80분)와 같은 자리수에 머문다.
+LLM_TIMEOUT_SEC = _int("LLM_TIMEOUT_SEC", 900)
+
 # ── 전사·화자분리 (CPU 고정 — GPU 는 사내 RAG 전용) ──────────────────────────
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "large-v3")
 DEVICE = os.environ.get("DEVICE", "cpu")
