@@ -262,3 +262,10 @@ a {
   flex-basis: 100%;
   margin: 0;
 }
+
+/* 목록 행의 처리 진행률 막대 (3단계). .progress 를 그대로 쓰고 행 폭에 맞게만 덮는다 —
+   업로드 진행률과 같은 모양이어야 "같은 것"으로 읽힌다. */
+.progress-row {
+  flex-basis: 100%;
+  margin-top: 4px;
+}

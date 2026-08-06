@@ -19,7 +19,12 @@ https://192.168.50.132:5150 {
         {$BASIC_AUTH_USER} {$BASIC_AUTH_HASH}
     }
     request_body {
-        max_size 300MB
+        # PRD 12장의 "업로드 상한 300MB". 단위는 **MiB** 로 쓴다 — Caddy 는 10진 MB
+        # (300,000,000B)와 2진 MiB(314,572,800B)를 구분하는데, api 의
+        # MAX_UPLOAD_BYTES(300*1024*1024)가 후자다. 2단계에서는 Caddy 쪽이 14MB 더
+        # 엄격해서 API 가드가 절대 도달할 수 없는 죽은 코드였다. 이중 방어가 실제로
+        # 이중이 되도록 두 값을 바이트까지 일치시킨다.
+        max_size 300MiB
     }
 
     handle /api/* {

@@ -1,11 +1,46 @@
 """환경변수 일괄 수집. 다른 모듈은 os.environ 을 직접 읽지 않고 여기서만 가져온다."""
 
+import logging
 import os
+
+log = logging.getLogger("meetingnote.config")
 
 
 def _int(name: str, default: int) -> int:
     raw = os.environ.get(name, "").strip()
     return int(raw) if raw else default
+
+
+def _sanitize_secret(name: str) -> str:
+    """토큰류 환경변수를 정리하고 **os.environ 에도 되써서** 오염을 무력화한다.
+
+    3단계 실측 사고: `.env` 에 `HF_TOKEN=   # 선택. 넣으면 pyannote…` 처럼 **빈 값 뒤에
+    한국어 인라인 주석**이 붙어 있었다. docker compose 는 값이 있는 줄(`BEAM_SIZE=5 # …`)
+    에서는 주석을 떼지만 값이 비어 있으면 `# …` 전체를 값으로 넘긴다. 그 결과
+    huggingface_hub 가 `Authorization: Bearer # 선택…` 헤더를 만들고, httpx 가 헤더를
+    ascii 로 인코딩하다 `UnicodeEncodeError: 'ascii' codec can't encode characters` 로
+    죽어 전사가 FAILED 로 끝났다.
+
+    `.env`·`.env.example` 을 고쳐 원인은 제거했지만, 여기서 한 번 더 막는다.
+    **huggingface_hub 는 우리 config 를 거치지 않고 os.environ 을 직접 읽으므로**
+    파이썬 변수만 비워서는 소용이 없다. worker 는 이 모듈을 faster_whisper 보다 먼저
+    import 하므로(모델 로드는 지연 import) 되쓰기가 항상 먼저 적용된다.
+
+    비ASCII 나 `#` 로 시작하는 값은 실제 토큰일 수 없다 — 조용히 무시하지 않고 경고를
+    남긴다. 진짜 토큰을 넣었는데 오타로 버려지면 사용자가 원인을 못 찾는다.
+    """
+    raw = os.environ.get(name, "")
+    token = raw.strip()
+    if token and (not token.isascii() or token.startswith("#")):
+        log.warning(
+            "%s 값이 토큰 형식이 아니어서 무시한다(%r). "
+            ".env 에서 빈 값 뒤에 인라인 주석을 붙이지 않았는지 확인하라.",
+            name,
+            token[:40],
+        )
+        token = ""
+    os.environ[name] = token
+    return token
 
 
 # ── 인프라 ───────────────────────────────────────────────────────────────────
@@ -35,14 +70,24 @@ COMPUTE_TYPE = os.environ.get("COMPUTE_TYPE", "int8")
 CPU_THREADS = _int("CPU_THREADS", 8)
 BEAM_SIZE = _int("BEAM_SIZE", 5)
 DIARIZATION = os.environ.get("DIARIZATION", "speechbrain")
-HF_TOKEN = os.environ.get("HF_TOKEN", "")
+# HF_TOKEN 은 8·10단계(pyannote 승격)에서만 쓰인다. 전사 모델
+# `Systran/faster-whisper-large-v3` 는 게이트가 없어 토큰이 아예 필요 없다(PRD 2장 #5).
+# 그런데 huggingface_hub 는 값이 있으면 무조건 Authorization 헤더에 실으므로, 쓰이지도
+# 않는 오염된 값 하나가 전사를 죽인다. 그래서 여기서 정리한다.
+HF_TOKEN = _sanitize_secret("HF_TOKEN")
 
 # ── 수명주기·상한 ────────────────────────────────────────────────────────────
-# 업로드 상한 300MB (PRD 12장). Caddy 의 `request_body max_size 300MB` 와 같은 값이어야
-# 한다 — 프록시가 먼저 끊고(413), API 검사는 Caddy 를 우회하는 경로(개발용 127.0.0.1:8100)
-# 를 위한 이중 방어다. 오디오 길이 125분 상한은 ffprobe 가 필요하므로 3단계 worker/audio.py.
+# 업로드 상한 300MB (PRD 12장). Caddy 의 `request_body max_size 300MiB` 와 **바이트까지
+# 같은 값**이어야 한다 — 프록시가 먼저 끊고(413), API 검사는 Caddy 를 우회하는 경로
+# (개발용 127.0.0.1:8100)를 위한 이중 방어다. 2단계에서는 Caddy 가 10진 300MB
+# (300,000,000B)로, 여기가 2진 300MiB(314,572,800B)로 어긋나 API 가드가 절대 도달할 수
+# 없는 죽은 코드였다. 3단계에서 Caddyfile 을 300MiB 로 바꿔 통일했다.
 MAX_UPLOAD_MB = _int("MAX_UPLOAD_MB", 300)
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+
+# 오디오 길이 상한(분) — PRD 12장 "오디오 길이 125분 초과는 거부".
+# 녹음 상한 120분(D12) + 여유 5분. 검사는 ffprobe 가 있는 워커에서 한다(worker/audio.py).
+MAX_AUDIO_MINUTES = _int("MAX_AUDIO_MINUTES", 125)
 
 AUDIO_RETENTION_DAYS = _int("AUDIO_RETENTION_DAYS", 7)
 MAX_RECORD_MINUTES = _int("MAX_RECORD_MINUTES", 60)

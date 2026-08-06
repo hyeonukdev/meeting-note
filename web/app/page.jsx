@@ -28,6 +28,10 @@ function badgeKind(status) {
   return 'active';
 }
 
+// 진행률 막대를 그릴 상태. 숫자만으로는 "값이 오르고 있다"가 잘 읽히지 않는다 —
+// 전사는 최장 80분이고, 그 사이 화면이 살아 있음을 보여 주는 것이 진행률의 목적이다(PRD D10).
+const PROGRESS_BAR_STATUSES = ['NORMALIZING', 'TRANSCRIBING', 'DIARIZING'];
+
 /** 목록에 한 줄로 보여줄 진행 상황 (PRD 6.2·6.3). */
 function progressText(m) {
   if (m.status === 'QUEUED') {
@@ -36,7 +40,8 @@ function progressText(m) {
   if (m.status === 'SUMMARIZING' && m.chunk_total) {
     return `청크 ${m.chunk_done ?? 0}/${m.chunk_total}`;
   }
-  if (m.status === 'TRANSCRIBING' || m.status === 'NORMALIZING' || m.status === 'DIARIZING') {
+  if (PROGRESS_BAR_STATUSES.includes(m.status) || m.status === 'TRANSCRIBED') {
+    // TRANSCRIBED 는 전사 진행률 100% 다. 4단계에서 요약(청크 k/m)으로 이어진다.
     return `${m.progress_pct ?? 0}%`;
   }
   return '';
@@ -193,6 +198,17 @@ export default function Home() {
                 {progressText(m) ? <span className="meeting-progress">{progressText(m)}</span> : null}
                 {etaText(m.eta_sec) ? <span className="meeting-meta">{etaText(m.eta_sec)}</span> : null}
               </div>
+              {PROGRESS_BAR_STATUSES.includes(m.status) ? (
+                <div
+                  className="progress progress-row"
+                  role="progressbar"
+                  aria-valuenow={m.progress_pct ?? 0}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
+                  <span style={{ width: `${m.progress_pct ?? 0}%` }} />
+                </div>
+              ) : null}
               {m.status === 'FAILED' && m.error ? <p className="msg-error">{m.error}</p> : null}
             </li>
           ))}
