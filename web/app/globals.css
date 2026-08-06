@@ -75,3 +75,190 @@ a {
 .muted {
   color: var(--text-dim);
 }
+
+/* ── 업로드 · 목록 (2단계) ─────────────────────────────────────────────────
+   1단계 규칙대로 색·간격은 :root 변수만 참조한다. --rec 은 녹음 버튼(6단계) 전용이므로
+   여기서 쓰지 않는다. */
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 20px;
+  margin-bottom: 32px;
+}
+
+.card-title {
+  margin: 0 0 16px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.field {
+  margin-bottom: var(--gap);
+}
+
+.field label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.field input[type='text'] {
+  width: 100%;
+  padding: 9px 11px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font: inherit;
+}
+
+.field input[type='file'] {
+  width: 100%;
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.field input[type='file']::file-selector-button {
+  margin-right: 10px;
+  padding: 7px 12px;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.field input:disabled,
+.btn-primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.hint {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.btn-primary {
+  padding: 9px 18px;
+  background: var(--accent);
+  color: #fff;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* 업로드 진행률 (PRD 6.3 UPLOADING) */
+.progress {
+  margin-top: var(--gap);
+  height: 6px;
+  background: var(--surface-2);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.progress > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.2s ease-out;
+}
+
+.msg-error {
+  margin: 12px 0 0;
+  font-size: 13px;
+  color: var(--err);
+}
+
+.meeting-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.meeting-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px var(--gap);
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  margin-bottom: 8px;
+}
+
+.meeting-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.meeting-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.meeting-meta {
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.meeting-state {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.meeting-progress {
+  font-size: 13px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.badge {
+  padding: 2px 9px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.badge-queued {
+  color: var(--text-dim);
+  background: var(--surface-2);
+}
+
+.badge-active {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+.badge-done {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+
+.badge-failed {
+  color: var(--err);
+  border-color: var(--err);
+}
+
+.meeting-row .msg-error {
+  flex-basis: 100%;
+  margin: 0;
+}

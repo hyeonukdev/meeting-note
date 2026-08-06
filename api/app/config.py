@@ -38,6 +38,12 @@ DIARIZATION = os.environ.get("DIARIZATION", "speechbrain")
 HF_TOKEN = os.environ.get("HF_TOKEN", "")
 
 # ── 수명주기·상한 ────────────────────────────────────────────────────────────
+# 업로드 상한 300MB (PRD 12장). Caddy 의 `request_body max_size 300MB` 와 같은 값이어야
+# 한다 — 프록시가 먼저 끊고(413), API 검사는 Caddy 를 우회하는 경로(개발용 127.0.0.1:8100)
+# 를 위한 이중 방어다. 오디오 길이 125분 상한은 ffprobe 가 필요하므로 3단계 worker/audio.py.
+MAX_UPLOAD_MB = _int("MAX_UPLOAD_MB", 300)
+MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+
 AUDIO_RETENTION_DAYS = _int("AUDIO_RETENTION_DAYS", 7)
 MAX_RECORD_MINUTES = _int("MAX_RECORD_MINUTES", 60)
 MAX_EXTENSIONS = _int("MAX_EXTENSIONS", 1)

@@ -10,6 +10,11 @@ from app.config import REDIS_URL
 
 celery_app = Celery("meetingnote", broker=REDIS_URL, backend=REDIS_URL)
 
+# api 이미지는 worker 패키지를 담지 않는다(Dockerfile 은 app 만 COPY). 그래서 api 는
+# 태스크 함수를 import 하지 않고 이 이름으로 send_task 한다. 워커 쪽 @task 데코레이터도
+# 같은 상수를 name 으로 쓰므로 양쪽이 어긋날 수 없다.
+PROCESS_MEETING_TASK = "worker.tasks.process_meeting"
+
 celery_app.conf.update(
     # 워커가 죽었을 때 작업을 잃지 않는다 — 전사 1건이 45~80분이므로 유실 비용이 크다.
     task_acks_late=True,
