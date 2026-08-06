@@ -1,16 +1,20 @@
-"""회의 엔드포인트 — PRD 12장 중 2·4단계 5개.
+"""회의 엔드포인트 — PRD 12장 중 2·4·5단계 6개.
 
   POST  /api/meetings                 업로드 → 레코드 생성 + 오디오 저장 + 큐잉 → 202
-  GET   /api/meetings?limit&cursor    목록 (keyset 페이지네이션)
+  GET   /api/meetings?limit&cursor    목록 (keyset 페이지네이션, 태그 포함)
   GET   /api/meetings/{id}/status     경량 폴링
-  GET   /api/meetings/{id}            상세 (요약 + 전사 + 액션아이템)      ← 4단계
+  GET   /api/meetings/{id}            상세 (요약 + 전사 + 액션아이템 + 태그)  ← 4·5단계
   PATCH /api/meetings/{id}            제목·요약·액션아이템 수정(edited=true) ← 4단계
+  PUT   /api/meetings/{id}/tags       태그 지정·승인·거절 (source=human)      ← 5단계
 
 이 모듈에 인증 코드는 없다. Caddy Basic Auth 가 전담한다(PRD 12장). 동일 오리진이라
 CORS 설정도 없다. 요약 LLM 호출은 워커만 한다 — api 는 Ollama 를 아예 부르지 않는다.
 
+**api 이미지는 `worker/` 를 담지 않는다**(`api/Dockerfile` 이 `app` 만 COPY). 그래서
+태그 draft 처리에 `worker/tagging.py` 를 재사용할 수 없고, 여기에 최소한의 같은 규칙을
+다시 쓴다. 두 곳이 어긋나지 않도록 **대조 키는 `app.models.alias_key` 하나만** 쓴다.
+
 나머지 엔드포인트는 화면과 데이터가 생기는 단계에 함께 붙인다:
-  5단계 PUT /{id}/tags
   7단계 POST /{id}/resummarize|reprocess|review, DELETE /{id}[/audio]
 """
 
@@ -31,12 +35,23 @@ from app.celery_app import PROCESS_MEETING_TASK, celery_app
 from app.config import AUDIO_DIR, AUDIO_RETENTION_DAYS, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB
 from app.db import get_session
 from app.models import (
+    CAT_MEETING_TYPE,
+    KIND_SINGLE,
     STATUS_FAILED,
     STATUS_QUEUED,
+    TAG_SOURCE_HUMAN,
+    TAG_SOURCE_LLM,
+    TAG_STATUS_CONFIRMED,
+    TAG_STATUS_SUGGESTED,
     ActionItem,
     Meeting,
+    MeetingTag,
     Summary,
+    TagCategory,
+    TagOption,
     Transcript,
+    alias_key,
+    auto_title,
     today_kst,
 )
 from app.schemas import (
@@ -47,6 +62,8 @@ from app.schemas import (
     MeetingListPage,
     MeetingPatch,
     MeetingStatus,
+    MeetingTagOut,
+    MeetingTagsPut,
     SummaryOut,
     TranscriptOut,
 )
@@ -97,7 +114,41 @@ def _queue_positions(session: Session) -> dict[int, int]:
     return {mid: idx + 1 for idx, mid in enumerate(ids)}
 
 
-def _list_item(meeting: Meeting, queue_pos: dict[int, int]) -> MeetingListItem:
+def _tags_of(session: Session, meeting_ids: list[int]) -> dict[int, list[MeetingTagOut]]:
+    """회의별 태그를 한 번의 쿼리로 읽는다 (PRD 12장 "목록·상세에 태그 포함").
+
+    목록 20행 × 태그 몇 개를 행마다 조회하면 폴링 5초마다 쿼리가 수십 개씩 나간다.
+    카테고리 정렬 순서로 돌려주므로 화면은 받은 순서대로 그리면 된다.
+    """
+    if not meeting_ids:
+        return {}
+    rows = session.execute(
+        select(MeetingTag, TagOption, TagCategory)
+        .join(TagOption, TagOption.id == MeetingTag.option_id)
+        .join(TagCategory, TagCategory.id == TagOption.category_id)
+        .where(MeetingTag.meeting_id.in_(meeting_ids))
+        .order_by(TagCategory.sort, TagCategory.id, TagOption.value)
+    ).all()
+
+    out: dict[int, list[MeetingTagOut]] = {}
+    for tag, option, category in rows:
+        out.setdefault(tag.meeting_id, []).append(
+            MeetingTagOut(
+                option_id=option.id,
+                category_id=category.id,
+                category=category.name,
+                kind=category.kind,
+                value=option.value,
+                source=tag.source,
+                status=tag.status,
+            )
+        )
+    return out
+
+
+def _list_item(
+    meeting: Meeting, queue_pos: dict[int, int], tags: list[MeetingTagOut] | None = None
+) -> MeetingListItem:
     return MeetingListItem(
         id=meeting.id,
         title=meeting.title,
@@ -111,6 +162,7 @@ def _list_item(meeting: Meeting, queue_pos: dict[int, int]) -> MeetingListItem:
         queue_pos=queue_pos.get(meeting.id),
         error=meeting.error,
         created_at=meeting.created_at,
+        tags=tags or [],
     )
 
 
@@ -176,6 +228,7 @@ def _detail(session: Session, meeting: Meeting) -> MeetingDetail:
                 next_agenda=summary.next_agenda or [],
                 project_notes=summary.project_notes or [],
                 edited=summary.edited,
+                owner_dropped=summary.owner_dropped or [],
                 updated_at=summary.updated_at,
             )
             if summary is not None
@@ -200,6 +253,7 @@ def _detail(session: Session, meeting: Meeting) -> MeetingDetail:
             )
             for item in items
         ],
+        tags=_tags_of(session, [meeting.id]).get(meeting.id, []),
     )
 
 
@@ -242,10 +296,8 @@ def _store_audio(upload: UploadFile, meeting_id: int) -> tuple[str, int]:
 def _parse_tags_draft(raw: str | None) -> list[dict]:
     """태그 draft(PRD 10.3) 파싱.
 
-    **5단계까지 저장할 곳이 없다.** 태그 3테이블이 5단계 산출물이므로 여기서는 형식만
-    확인하고 버린다. 그래도 지금 필드를 받는 이유는 업로드 요청 형식을 2단계와
-    6단계(녹음 UI)에서 두 번 바꾸지 않기 위해서다 — 녹음 중 입력한 draft 를 업로드
-    multipart 에 실어 보내는 것이 고아 레코드를 만들지 않는 유일한 방식이다(PRD 10.3).
+    녹음 전·중에 입력한 값을 업로드 multipart 에 실어 보내는 것이 고아 레코드를 만들지
+    않는 가장 단순한 방식이다(PRD 10.3).
 
     형식: `[{"category": "제품", "value": "PathQuant"}, ...]` (PRD 9.4 tags_* 와 동일)
     깨진 draft 로 업로드를 실패시키지 않는다 — 90분 녹음을 태그 몇 개 때문에 잃는
@@ -262,6 +314,97 @@ def _parse_tags_draft(raw: str | None) -> list[dict]:
         log.warning("tags_draft 형식이 배열이 아니다 — 무시한다: %r", raw[:200])
         return []
     return [t for t in parsed if isinstance(t, dict)]
+
+
+def _resolve_option(
+    session: Session, category: TagCategory, value: str
+) -> TagOption | None:
+    """카테고리 안에서 값 하나를 마스터 항목으로 되돌린다 (별칭·표기차 흡수).
+
+    `worker/tagging.py::resolve_option` 과 같은 규칙이며 대조 키도 같다
+    (`app.models.alias_key`). api 이미지에 `worker/` 가 없어 재사용이 불가능하다.
+    """
+    key = alias_key(value)
+    if not key:
+        return None
+    options = (
+        session.execute(select(TagOption).where(TagOption.category_id == category.id))
+        .scalars()
+        .all()
+    )
+    for option in options:
+        if alias_key(option.value) == key:
+            return option
+    for option in options:
+        if any(alias_key(a) == key for a in (option.aliases or [])):
+            return option
+    return None
+
+
+def _apply_draft_tags(session: Session, meeting: Meeting, draft: list[dict]) -> list[str]:
+    """업로드 draft 를 `source='human'` 태그로 저장한다 (PRD 10.3).
+
+    사람이 고른 값이므로 `human` 이다 — 그래서 **분석이 끝난 뒤 자동 태깅이 덮어쓰지
+    못한다**(PRD 10.2). 마스터에 없는 값은 비활성 항목 + `suggested` 로 남겨 관리
+    화면에서 승인받게 한다(자동 태깅의 신규 값과 같은 취급).
+
+    Returns:
+        확정 저장된 회의 유형 값 목록(제목 자동 생성이 쓴다). 없으면 빈 목록.
+    """
+    if not draft:
+        return []
+
+    categories = {
+        cat.name: cat for cat in session.execute(select(TagCategory)).scalars().all()
+    }
+    by_key = {alias_key(name): cat for name, cat in categories.items()}
+
+    meeting_types: list[str] = []
+    used_single: set[int] = set()
+    seen_options: set[int] = set()
+
+    for item in draft:
+        raw_category = str(item.get("category") or "").strip()
+        raw_value = str(item.get("value") or "").strip()
+        if not raw_category or not raw_value:
+            continue
+        category = by_key.get(alias_key(raw_category))
+        if category is None:
+            log.warning("tags_draft: 모르는 카테고리 %r — 무시한다", raw_category)
+            continue
+        if category.kind == KIND_SINGLE and category.id in used_single:
+            log.warning("tags_draft: 단일 카테고리 %r 에 값이 둘 이상 — 뒤엣것 무시", category.name)
+            continue
+
+        option = _resolve_option(session, category, raw_value)
+        status = TAG_STATUS_CONFIRMED
+        if option is None:
+            # 마스터 밖의 값. 항목 행은 만들되 비활성으로 두고 제안 상태로 남긴다
+            # (`worker/tagging.py::_ensure_option` 과 같은 규칙).
+            option = TagOption(
+                category_id=category.id, value=raw_value, aliases=[], active=False
+            )
+            session.add(option)
+            session.flush()
+            status = TAG_STATUS_SUGGESTED
+
+        if option.id in seen_options:
+            continue
+        seen_options.add(option.id)
+        session.add(
+            MeetingTag(
+                meeting_id=meeting.id,
+                option_id=option.id,
+                source=TAG_SOURCE_HUMAN,
+                status=status,
+            )
+        )
+        if category.kind == KIND_SINGLE:
+            used_single.add(category.id)
+        if category.name == CAT_MEETING_TYPE and status == TAG_STATUS_CONFIRMED:
+            meeting_types.append(option.value)
+
+    return meeting_types
 
 
 # ── 엔드포인트 ───────────────────────────────────────────────────────────────
@@ -287,14 +430,12 @@ def create_meeting(
 
     now = datetime.now(timezone.utc)
     meeting_date = today_kst()
-    clean_title = (title or "").strip()
-    if not clean_title:
-        # PRD 10.3: 날짜 + 회의유형. 회의유형은 태그이므로 5단계 자동 태깅이 붙을 때
-        # 제목 보강도 함께 온다. 2단계는 날짜까지만.
-        clean_title = f"{meeting_date.isoformat()} 회의"
+    user_title = (title or "").strip()
 
     meeting = Meeting(
-        title=clean_title,
+        # 제목은 draft 태그를 저장한 뒤에 확정한다 — 회의 유형을 알아야
+        # `2026-08-06 주간 정례` 를 만들 수 있다(PRD 10.3).
+        title=user_title or auto_title(meeting_date),
         meeting_date=meeting_date,
         status=STATUS_QUEUED,
         progress_pct=0,
@@ -302,7 +443,26 @@ def create_meeting(
         audio_expires_at=now + timedelta(days=AUDIO_RETENTION_DAYS),
     )
     session.add(meeting)
-    session.flush()  # id 확정 — 오디오 파일명에 쓴다
+    session.flush()  # id 확정 — 오디오 파일명과 태그가 쓴다
+
+    # 태그 draft 저장 실패로 업로드를 실패시키지 않는다 — 90분 녹음을 태그 때문에
+    # 잃는 것이 훨씬 큰 사고다(위 `_parse_tags_draft` 와 같은 판단).
+    #
+    # **SAVEPOINT 로 감싼다.** 그냥 `rollback()` 하면 위에서 flush 한 `meetings` 행까지
+    # 함께 사라져 오디오 파일명에 쓸 id 가 무효가 된다. 중첩 트랜잭션은 draft 부분만
+    # 되돌리고 회의 레코드는 남긴다.
+    meeting_types: list[str] = []
+    try:
+        with session.begin_nested():
+            meeting_types = _apply_draft_tags(session, meeting, draft)
+    except Exception:
+        log.exception("tags_draft 저장 실패 — 태그 없이 진행한다 meeting_id=%s", meeting.id)
+        meeting_types = []
+
+    if not user_title and meeting_types:
+        # PRD 10.3: `2026-08-06 주간 정례`. draft 에 회의 유형이 없으면 워커의 자동
+        # 태깅이 유형을 확정한 뒤 같은 규칙으로 다시 채운다(worker/tasks.py).
+        meeting.title = auto_title(meeting_date, meeting_types[0])
 
     try:
         key, size = _store_audio(audio, meeting.id)
@@ -336,10 +496,11 @@ def create_meeting(
     session.commit()
 
     log.info(
-        "업로드 완료 meeting_id=%s bytes=%s task_id=%s tags_draft=%d건(5단계 반영)",
+        "업로드 완료 meeting_id=%s bytes=%s task_id=%s title=%r tags_draft=%d건",
         meeting.id,
         size,
         async_result.id,
+        meeting.title,
         len(draft),
     )
     return MeetingCreated(meeting_id=meeting.id, task_id=async_result.id)
@@ -363,9 +524,10 @@ def list_meetings(
 
     rows = session.execute(stmt).scalars().all()
     queue_pos = _queue_positions(session)
+    tags = _tags_of(session, [m.id for m in rows])
 
     return MeetingListPage(
-        items=[_list_item(m, queue_pos) for m in rows],
+        items=[_list_item(m, queue_pos, tags.get(m.id)) for m in rows],
         # 마지막 페이지에서는 null. 정확히 limit 개가 찼을 때만 다음 페이지가 있을 수 있다.
         next_cursor=rows[-1].id if len(rows) == limit else None,
     )
@@ -476,6 +638,139 @@ def patch_meeting(
         patch.title is not None,
         patch.summary is not None,
         len(patch.action_items) if patch.action_items is not None else None,
+    )
+    session.refresh(meeting)
+    return _detail(session, meeting)
+
+
+@router.put("/{meeting_id}/tags", response_model=MeetingDetail)
+def put_meeting_tags(
+    meeting_id: int,
+    body: MeetingTagsPut,
+    session: Session = Depends(get_session),
+) -> MeetingDetail:
+    """태그 지정·승인·거절 (PRD 12장). 주는 목록이 곧 최종 태그 집합이다.
+
+    **`source` 는 이번 요청이 실제로 바꾼 행에만 새로 매긴다.**
+
+      - 이번 요청에서 `suggested`(또는 없던 행) → `confirmed` 로 올라간 것 = 사람의 승인
+        → `source='human'`. 그 표시가 있어야 재처리 때 LLM 이 덮어쓰지 않는다
+        (PRD 10.2 — 인수기준 "사람이 수정한 태그가 재처리 후에도 유지된다").
+      - 상태가 그대로인 행은 **기존 `source` 를 그대로 둔다.**
+
+    요청 본문에는 `source` 가 없으므로 예전에는 `status` 만 보고 매겼고, 그 한 줄이
+    양방향으로 데이터를 망가뜨렸다.
+      (a) 제안 1건을 **거절만** 해도 나머지 `llm/confirmed` 태그가 전부 `human` 으로
+          승격되어 **재처리가 영원히 갱신하지 못하는 행**이 됐다.
+      (b) 반대로 사람이 만든 `human/suggested` 행이 `llm` 으로 강등되어 다음 재처리에
+          조용히 사라졌다.
+    둘 다 "이번 요청이 무엇을 바꿨는가"를 보지 않아서 생긴 일이다.
+
+    승인의 부수 효과 하나: 확정된 항목이 비활성이면 `active=True` 로 올린다. LLM 제안은
+    비활성 항목 행으로 저장되므로, 승인이 곧 PRD 10.2 의 "승인 시 `tag_options` 에 등록"
+    이다.
+
+    거절은 목록에서 빼는 것이다. 그때 남는 비활성 항목 행은 **자동으로 지우지 않는다** —
+    "관리자가 방금 비활성화한 항목"과 구분할 수 없어서다(`app/models.py::TagOption` 주석).
+    정리는 `/settings/tags` 에서 사람이 한다.
+    """
+    meeting = session.get(Meeting, meeting_id)
+    if meeting is None:
+        raise HTTPException(status_code=404, detail="회의를 찾을 수 없습니다.")
+
+    # 같은 option_id 가 두 번 오면 **먼저 온 것**을 쓴다(순서 유지).
+    wanted: dict[int, str] = {}
+    for item in body.tags:
+        wanted.setdefault(item.option_id, item.status)
+
+    options = (
+        session.execute(select(TagOption).where(TagOption.id.in_(list(wanted) or [-1])))
+        .scalars()
+        .all()
+    )
+    found = {opt.id: opt for opt in options}
+    missing = [oid for oid in wanted if oid not in found]
+    if missing:
+        raise HTTPException(status_code=400, detail=f"없는 태그 항목입니다: {missing}")
+
+    # 단일(single) 카테고리에 확정 항목이 둘 이상이면 거부한다. 조용히 하나만 저장하면
+    # 사용자는 자기가 고른 것이 저장됐다고 믿는다. 제안(suggested)은 아직 확정이 아니라
+    # 세지 않는다 — LLM 이 후보를 둘 낸 것이 사용자 입력 오류는 아니다.
+    categories = {
+        cat.id: cat
+        for cat in session.execute(
+            select(TagCategory).where(
+                TagCategory.id.in_({opt.category_id for opt in options} or {-1})
+            )
+        )
+        .scalars()
+        .all()
+    }
+    per_category: dict[int, int] = {}
+    for option_id, status in wanted.items():
+        if status != TAG_STATUS_CONFIRMED:
+            continue
+        cid = found[option_id].category_id
+        per_category[cid] = per_category.get(cid, 0) + 1
+    for category_id, count in per_category.items():
+        category = categories.get(category_id)
+        if category is not None and category.kind == KIND_SINGLE and count > 1:
+            raise HTTPException(
+                status_code=400,
+                detail=f"'{category.name}' 카테고리에는 항목을 하나만 지정할 수 있습니다.",
+            )
+
+    # 지우기 **전에** 기존 행의 (source, status) 를 읽어 둔다. 이번 요청이 무엇을
+    # 바꿨는지는 이 스냅숏과의 비교로만 알 수 있다.
+    before = {
+        row.option_id: (row.source, row.status)
+        for row in session.execute(
+            select(MeetingTag).where(MeetingTag.meeting_id == meeting.id)
+        )
+        .scalars()
+        .all()
+    }
+
+    session.execute(delete(MeetingTag).where(MeetingTag.meeting_id == meeting.id))
+    activated = 0
+    confirmed = 0
+    promoted = 0
+    for option_id, status in wanted.items():
+        option = found[option_id]
+        prev_source, prev_status = before.get(option_id, (None, None))
+
+        if status == TAG_STATUS_CONFIRMED and prev_status != TAG_STATUS_CONFIRMED:
+            source = TAG_SOURCE_HUMAN  # 이번 요청의 승인·신규 지정
+            promoted += 1
+        elif prev_source is not None:
+            source = prev_source  # 상태가 그대로면 소유자도 그대로
+        else:
+            source = TAG_SOURCE_LLM  # 없던 행이 제안으로 들어온 경우
+
+        if status == TAG_STATUS_CONFIRMED:
+            confirmed += 1
+            if not option.active:
+                option.active = True  # 승인 = 마스터 등록 (PRD 10.2)
+                activated += 1
+
+        session.add(
+            MeetingTag(
+                meeting_id=meeting.id,
+                option_id=option_id,
+                source=source,
+                status=status,
+            )
+        )
+
+    session.commit()
+    log.info(
+        "태그 지정 meeting_id=%s 확정=%d건(이번에 승격 %d건) 제안유지=%d건 "
+        "(마스터 신규 등록 %d건)",
+        meeting.id,
+        confirmed,
+        promoted,
+        len(wanted) - confirmed,
+        activated,
     )
     session.refresh(meeting)
     return _detail(session, meeting)

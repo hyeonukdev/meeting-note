@@ -21,11 +21,12 @@ import logging
 import time
 from pathlib import Path
 
+from celery.signals import worker_ready
 from sqlalchemy import delete, select
 
 from app.celery_app import PROCESS_MEETING_TASK, celery_app
 from app.config import AUDIO_DIR, LLM_MODEL, WHISPER_MODEL
-from app.db import SessionLocal
+from app.db import SessionLocal, init_db
 from app.models import (
     STATUS_DONE,
     STATUS_FAILED,
@@ -37,9 +38,18 @@ from app.models import (
     Meeting,
     Summary,
     Transcript,
+    auto_title,
 )
 from worker.audio import AudioError, check_duration_limit, normalized_wav, probe_duration_sec
 from worker.summarize import SummarizeError, SummaryResult, chunk, refine
+from worker.tagging import (
+    TagMaster,
+    apply_tags,
+    build_initial_prompt,
+    classify,
+    load_master,
+    meeting_type_value,
+)
 from worker.transcribe import TranscriptResult, transcribe
 
 log = logging.getLogger(__name__)
@@ -62,6 +72,31 @@ _TRANSCRIBE_DONE_STATUSES = (STATUS_TRANSCRIBED, STATUS_SUMMARIZING)
 
 # error 컬럼에 남길 메시지 상한. 트레이스백 전체가 UI 로 흘러나가지 않게 자른다.
 _ERROR_MAX_CHARS = 1000
+
+# 전사 결과가 비어 있을 때 요약 자리에 남기는 문장. `error` 가 아니라 `summary_md` 다 —
+# 처리는 정상적으로 끝났고, 녹음에 말소리가 없었다는 것이 결과다.
+EMPTY_TRANSCRIPT_SUMMARY = (
+    "전사된 발화가 없어 요약할 내용이 없습니다. "
+    "녹음에 말소리가 담겼는지, 마이크 입력이 정상이었는지 확인해 주세요."
+)
+
+
+@worker_ready.connect
+def _ensure_schema(**_kwargs) -> None:
+    """워커도 기동 시 테이블·시드를 보장한다 (idempotent — `app/db.py::init_db`).
+
+    예전에는 `init_db()` 가 api 에만 있었다. `pg-data` 볼륨을 새로 만든 직후 worker 가
+    api 보다 먼저 첫 태스크를 집으면 `UndefinedTable` 로 죽는다 — compose 의 두 서비스는
+    db 만 기다릴 뿐 서로를 기다리지 않는다. `depends_on: api` 대신 여기서 보장하는 이유는
+    **api 가 죽어도 워커는 독립적으로 정상이어야 하기 때문**이다(호스트 포트는 늘리지
+    않는다). 둘이 동시에 create_all 을 돌려 경합하면 한쪽만 실패하고, 그 실패는 다음
+    태스크에 영향이 없으므로 로그만 남긴다.
+    """
+    try:
+        init_db()
+        log.info("worker: db ready")
+    except Exception:
+        log.exception("worker: init_db 실패 — api 가 이미 만들었을 수 있다(계속 진행)")
 
 
 # ── 상태 전이 헬퍼 ───────────────────────────────────────────────────────────
@@ -109,7 +144,9 @@ def _store_transcript(session, meeting: Meeting, result: TranscriptResult, proc_
     session.commit()
 
 
-def _summarize_meeting(session, meeting: Meeting, full_text: str) -> SummaryResult:
+def _summarize_meeting(
+    session, meeting: Meeting, full_text: str, master: TagMaster
+) -> SummaryResult:
     """TRANSCRIBED → SUMMARIZING k/m → (호출자가 DONE) (PRD 6.2·9장).
 
     청킹은 여기서 먼저 한다 — `chunk_total` 을 알아야 `청크 k/m` 진행률을 낼 수 있고,
@@ -121,6 +158,27 @@ def _summarize_meeting(session, meeting: Meeting, full_text: str) -> SummaryResu
     """
     chunks = chunk(full_text)  # 청크 20개 초과면 SummarizeError → 호출자가 FAILED
     total = len(chunks)
+
+    if total == 0:
+        # **전사본이 비었다 (무음 녹음·전부 VAD 제거).**
+        #
+        #   예전에는 `refine([])` 가 SummarizeError 를 던져 FAILED 로 끝났다. 그런데
+        #   여기까지 오는 데 이미 45~80분의 CPU 전사를 썼고, 그 결과가 "빈 문자열"인
+        #   것은 오류가 아니라 사실이다. FAILED 로 떨구면 사용자가 할 수 있는 일은
+        #   같은 파일을 다시 올려 45~80분을 처음부터 다시 돌리는 것뿐이다(재요약
+        #   버튼은 7단계). 요약할 것이 없다는 사실을 요약 자리에 적고 정상 종료한다.
+        #   **LLM 을 한 번도 부르지 않는다.**
+        log.warning(
+            "meeting_id=%s 전사 내용이 비어 있다 — 요약을 건너뛰고 DONE 으로 끝낸다",
+            meeting.id,
+        )
+        meeting.status = STATUS_SUMMARIZING
+        meeting.chunk_done = 0
+        meeting.chunk_total = 0
+        meeting.eta_sec = None
+        meeting.error = None
+        session.commit()
+        return SummaryResult(summary_md=EMPTY_TRANSCRIPT_SUMMARY, chunk_total=0)
 
     meeting.status = STATUS_SUMMARIZING
     meeting.progress_pct = 0
@@ -158,10 +216,17 @@ def _summarize_meeting(session, meeting: Meeting, full_text: str) -> SummaryResu
             meeting.eta_sec,
         )
 
-    # 참석자 목록(owners)은 태그 마스터가 생기는 5단계에서 주입한다. 그때부터
-    # `/api/generate` 의 동적 enum 이 담당자 환각을 구조적으로 차단한다(PRD 9.4).
-    # 4단계는 마스터가 없으므로 None — 프롬프트가 "이름이 명시된 경우만" 으로 억제한다.
-    return refine(chunks, owners=None, on_chunk=on_chunk)
+    # 5단계 주입 — 참석자·태그 마스터가 `/api/generate` 의 동적 enum 이 되어 존재하지
+    # 않는 담당자·태그를 모델이 문법 수준에서 만들어낼 수 없다(PRD 9.4). 마스터가
+    # 비어 있으면 전부 None 이 되어 4단계와 동일하게 동작한다.
+    tag_options = {cat.name: cat.values for cat in master.categories if cat.values}
+    return refine(
+        chunks,
+        owners=master.owners or None,
+        owner_aliases=master.owner_aliases or None,
+        tag_options=tag_options or None,
+        on_chunk=on_chunk,
+    )
 
 
 def _store_summary(
@@ -174,8 +239,9 @@ def _store_summary(
     추가·수정한 행(`source='human'`, 7단계 이후)을 재요약이 지우면 수정이 한 번에
     사라진다. PRD 10.2 가 태그에 대해 정한 "`source=human` 우선" 규칙과 같은 원칙이다.
 
-    `tags_existing`/`tags_new` 는 **저장하지 않는다** — 저장할 테이블(`meeting_tags`)이
-    5단계 산출물이다. 수집된 값은 로그로만 남긴다.
+    `tags_existing`/`tags_new` 의 저장은 `_apply_auto_tags` 가 이 함수보다 **먼저**
+    수행한다 — 태그는 상태가 아직 `SUMMARIZING` 일 때 붙어야 하고(PRD 6.2 "요약 + 자동
+    태깅"), 제목 자동 생성이 그 결과를 읽기 때문이다.
     """
     row = session.scalar(select(Summary).where(Summary.meeting_id == meeting.id))
     if row is None:
@@ -186,6 +252,9 @@ def _store_summary(
     row.decisions = result.decisions
     row.next_agenda = result.next_agenda
     row.project_notes = result.project_notes
+    # 참석자 마스터에 붙이지 못해 비워진 담당자. 여기 남겨야 상세 API·화면이
+    # "N건이 비워졌다"를 보여 줄 수 있다(5단계 필수 이월 — 유실 가시화).
+    row.owner_dropped = result.dropped_owners or []
     row.edited = False  # LLM 이 새로 쓴 내용이므로 "사람이 수정함" 표시를 되돌린다
 
     session.execute(
@@ -215,13 +284,64 @@ def _store_summary(
     meeting.error = None
     session.commit()
 
-    if result.tags_existing or result.tags_new:
-        log.info(
-            "자동 태깅 후보(5단계에서 저장) meeting_id=%s existing=%s new=%s",
-            meeting.id,
-            result.tags_existing,
-            result.tags_new,
+
+def _apply_auto_tags(
+    session,
+    meeting: Meeting,
+    result: SummaryResult,
+    master: TagMaster,
+    transcript: str | None = None,
+) -> None:
+    """자동 태깅 + 제목 자동 생성 (PRD 10.2·10.3). `DONE` 전환 **전에** 부른다.
+
+    **실패해도 회의를 FAILED 로 떨구지 않는다.** 전사 45~80분 + 요약 3~5분이 끝난
+    회의를 태그 저장 실패 하나로 되돌리는 것은 D11 이 금지한 종류의 비용 불균형이다.
+    태그가 없는 회의록은 여전히 쓸모가 있다 — 경고만 남기고 요약 저장으로 넘어간다.
+    """
+    try:
+        # 전사본을 함께 넘겨 **녹취록에 이름이 나오지 않은 참석자 태그를 버린다.**
+        # 동적 enum 은 없는 이름을 지어내는 것만 막고, 마스터에 있는 이름을 근거 없이
+        # 고르는 것은 막지 못한다(5단계 실측 — tagging.GROUNDED_CATEGORIES 주석).
+        assignments = classify(
+            result.tags_existing, result.tags_new, master, transcript=transcript
         )
+        applied = apply_tags(
+            session,
+            meeting.id,
+            assignments,
+            dropped_owners=result.dropped_owners,
+            # `dropped_owners` 도 같은 근거 검사를 받게 한다 — 그 경로만 검사를
+            # 건너뛰면 환각 이름이 참석자 마스터에 항목으로 영구히 남는다.
+            transcript=transcript,
+        )
+        session.flush()
+
+        # 제목 자동 생성 (PRD 10.3): `2026-08-06 주간 정례`.
+        # **아직 기본 제목인 회의만** 덮는다. 사용자가 손으로 지은 제목이나 업로드
+        # draft 로 이미 회의 유형이 붙은 제목을 자동 태깅이 다시 바꾸면, 재처리
+        # 한 번에 제목이 사람 몰래 달라진다.
+        #
+        # `meeting_type_value` 는 **`status='confirmed'` 인 회의 유형만** 본다.
+        # 근거 없는 회의 유형은 이제 `suggested` 로 내려가므로(tagging 의 최소 근거
+        # 규칙) 제목까지 번지지 않는다. 실측: 녹취록에 "킥오프"가 0회인데 제목이
+        # `2026-08-06 킥오프` 가 됐고, 제목을 되돌릴 UI 는 아직 없다.
+        day = meeting.meeting_date
+        if day is not None and (meeting.title or "") == auto_title(day):
+            kind = meeting_type_value(session, meeting.id)
+            if kind:
+                meeting.title = auto_title(day, kind)
+                log.info("제목 자동 생성 meeting_id=%s → %r", meeting.id, meeting.title)
+
+        session.commit()
+        log.info(
+            "자동 태깅 완료 meeting_id=%s confirmed=%d suggested=%d",
+            meeting.id,
+            applied.confirmed,
+            applied.suggested,
+        )
+    except Exception:
+        log.exception("자동 태깅 실패 — 요약은 그대로 저장한다 meeting_id=%s", meeting.id)
+        session.rollback()
 
 
 # ── 태스크 ───────────────────────────────────────────────────────────────────
@@ -245,11 +365,31 @@ def process_meeting(self, meeting_id: int) -> dict:
             log.warning("process_meeting: 레코드 없음 meeting_id=%s", meeting_id)
             return {"meeting_id": meeting_id, "accepted": False, "reason": "not_found"}
 
-        if meeting.status == STATUS_DONE:
+        # **재배달 방어 (PRD D11 "자동 재시도 없음").**
+        #
+        #   `task_acks_late=True` 라 워커 크래시나 브로커 visibility timeout 으로 같은
+        #   메시지가 다시 배달될 수 있다. DONE 은 예전부터 막았지만 **FAILED 에는 가드가
+        #   없어** 재배달 한 번이 정규화 → 45~80분 CPU 전사 → GPU 요약을 통째로 다시
+        #   돌렸다. 아무도 지시하지 않은 재시도이며, GPU 전력이 상한(390W)에 붙는 구간이
+        #   무인으로 재개된다. 실패 재시도는 7단계의 재처리 버튼이 상태를 되돌린 뒤
+        #   큐잉하므로 이 가드에 걸리지 않는다.
+        if meeting.status in (STATUS_DONE, STATUS_FAILED):
             log.warning(
-                "process_meeting: 이미 완료된 레코드 — 건너뛴다 meeting_id=%s", meeting.id
+                "process_meeting: 이미 끝난 레코드(%s) — 재배달로 보고 건너뛴다 "
+                "meeting_id=%s (재시도는 사람이 지시한다 — PRD D11)",
+                meeting.status,
+                meeting.id,
             )
-            return {"meeting_id": meeting.id, "accepted": False, "reason": "already_done"}
+            return {
+                "meeting_id": meeting.id,
+                "accepted": False,
+                "reason": f"already_{meeting.status.lower()}",
+            }
+
+        # 태그 마스터를 **한 번만** 읽어 전사 힌트·요약 enum·저장이 같은 스냅숏을 본다.
+        # 처리 중에 관리자가 항목을 추가해도 한 회의 안에서 스키마와 저장 기준이
+        # 어긋나지 않는다(어긋나면 enum 에 없던 값이 confirmed 로 저장된다).
+        master = load_master(session)
 
         # 전사를 다시 하지 않아도 되는 경우: 재배달(acks_late) 또는 요약 도중 크래시.
         # 전사본이 실제로 남아 있을 때만 건너뛴다 — 상태만 믿고 건너뛰면 빈 요약을 만든다.
@@ -274,7 +414,8 @@ def process_meeting(self, meeting_id: int) -> dict:
             # 요약 시간을 더하면 재요약을 반복할 때마다 값이 부풀어(98초 → 308초 → …)
             # 9단계 ETA 계수 학습이 쓸 데이터가 망가진다. 새로 재는 것도 답이 아니다 —
             # 전사 45~80분이 통계에서 사라진다. 지배항인 전사 실측을 그대로 남긴다.
-            summary = _summarize_meeting(session, meeting, resumed_text)
+            summary = _summarize_meeting(session, meeting, resumed_text, master)
+            _apply_auto_tags(session, meeting, summary, master, transcript=resumed_text)
             _store_summary(session, meeting, summary, None)
             log.info(
                 "DONE meeting_id=%s (전사 재사용) 청크=%d 요약=%.1f초",
@@ -338,25 +479,29 @@ def process_meeting(self, meeting_id: int) -> dict:
             )
             last_commit = time.monotonic()
 
+        # 사내 고유명사 힌트 (PRD 9.5). 태그 마스터의 제품·프로젝트 항목명을 나열한다 —
+        # 3단계 전사본에서 `한글과컴퓨터` → `h5` 오인식이 관측됐다. 마스터가 비어 있으면
+        # None 이라 3·4단계와 같은 동작이다.
+        initial_prompt = build_initial_prompt(master)
+
         # wav 중간파일은 이 with 블록을 벗어나는 순간 삭제된다 — 예외 경로 포함 (PRD D9).
         with normalized_wav(src) as wav:
             meeting.status = STATUS_TRANSCRIBING
             meeting.progress_pct = 0
             session.commit()
             log.info(
-                "TRANSCRIBING 시작 meeting_id=%s duration=%.1f초 wav=%s",
+                "TRANSCRIBING 시작 meeting_id=%s duration=%.1f초 wav=%s initial_prompt=%r",
                 meeting.id,
                 duration,
                 wav.name,
+                initial_prompt,
             )
             result = transcribe(
                 wav,
                 language=meeting.language or "ko",
                 duration_sec=duration,
                 on_progress=on_progress,
-                # PRD 9.5 의 태그 마스터 기반 initial_prompt 는 태그 3테이블이 생기는
-                # 5단계에서 여기로 주입한다. 지금은 마스터가 없으므로 None 이다.
-                initial_prompt=None,
+                initial_prompt=initial_prompt,
             )
 
         # ── TRANSCRIBED (전사 결과 즉시 커밋 — D11 의 재시도 분기점) ─────────
@@ -377,7 +522,8 @@ def process_meeting(self, meeting_id: int) -> dict:
         # ── SUMMARIZING k/m → DONE ───────────────────────────────────────────
         # 여기서 실패해도 위에서 커밋한 전사본은 그대로 남는다(PRD D11). 상태만
         # FAILED 로 바뀌고, 7단계의 "요약만 재시도" 가 그 전사본을 재사용한다.
-        summary = _summarize_meeting(session, meeting, result.full_text)
+        summary = _summarize_meeting(session, meeting, result.full_text, master)
+        _apply_auto_tags(session, meeting, summary, master, transcript=result.full_text)
         proc_sec = int(time.monotonic() - task_started)
         _store_summary(session, meeting, summary, proc_sec)
 

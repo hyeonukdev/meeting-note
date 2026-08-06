@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.db import init_db
-from app.routers import meetings
+from app.routers import meetings, tags
 
 # uvicorn 은 자기 로거만 설정하고 루트 로거는 WARNING 으로 남겨둔다. 그대로 두면
 # 업로드·큐잉 같은 우리 코드의 INFO 로그가 `docker compose logs api` 에 아예 나오지
@@ -24,7 +24,7 @@ log = logging.getLogger("meetingnote.api")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # create_all + 시드. 테이블 정의는 app.models(2단계), 시드는 5단계에서 붙는다.
+    # create_all + 컬럼 보정 + 태그 시드(전부 idempotent). PRD 11장.
     init_db()
     log.info("db ready")
     yield
@@ -40,6 +40,4 @@ def health():
 
 
 app.include_router(meetings.router)
-
-# 라우터 등록 자리:
-#   5단계 app.routers.tags
+app.include_router(tags.router)

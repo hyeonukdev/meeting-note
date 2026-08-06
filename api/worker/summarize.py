@@ -27,21 +27,29 @@
    (자동 재시도 없음).
 
 
-5단계(태그)와의 경계
+5단계에서 열린 것 — 동적 enum 두 개 (PRD 9.4)
 ────────────────────────────────────────────────────────────────────────────────
-PRD 9.4 스키마에는 `tags_existing`·`tags_new` 가 있고 `action_items[].owner` 는
-**참석자 목록으로 채우는 동적 enum** 이다. 그런데 태그 3테이블(`tag_categories`,
-`tags_options`, `meeting_tags`)은 5단계 산출물이라 **아직 마스터 데이터도, 저장할 테이블도
-없다.** 그래서 4단계는 이렇게 둔다:
+4단계는 태그 마스터가 없어 `owners` 를 항상 `None` 으로 받았고 `tags_existing.value` 도
+평문 `string` 이었다. 5단계에서 태그 3테이블이 생기면서 둘 다 **요청 시점 마스터로 채우는
+enum** 이 되었다. `/api/generate` 가 스키마를 실제로 강제하므로(PRD 2장 #4) 존재하지 않는
+담당자·태그를 모델이 **문법 수준에서 만들어낼 수 없다**(환각의 구조적 차단).
 
-- `owner`: `owners` 인자가 비면 enum 대신 **자유 문자열**을 허용한다(전사에 이름이 명시된
-  경우만 채우도록 프롬프트로 억제한다). 5단계가 참석자 목록을 넘기면 그 순간부터
-  `/api/generate` 가 enum 을 강제해 **존재하지 않는 담당자를 모델이 만들어낼 수 없게** 된다
-  (PRD 9.4 "환각의 구조적 차단"). 주입 지점은 `refine(owners=…)` 하나다 — 3단계가
-  `initial_prompt` 를 열어 둔 방식과 같다.
-- `tags_existing`/`tags_new`: **스키마에는 넣고 응답도 수집하지만 저장하지 않는다.**
-  저장할 테이블이 5단계에 생긴다. 스키마에서 지금 빼면 5단계에 프롬프트·스키마를 다시
-  바꿔야 하고, 그러면 이 단계에서 검증한 출력 형식이 무효가 된다.
+주입 지점은 `refine(owners=…, owner_aliases=…, tag_categories=…, tag_values=…)` 하나이며,
+모두 기본값 `None` 이라 **마스터가 비어 있으면 4단계와 똑같이 동작한다** — 항목을 아직
+등록하지 않은 첫 사용자가 enum `[]` 때문에 아무 태그도 못 받는 상태에 빠지지 않는다.
+
+`owner` 정규화 순서 — **별칭 → 존칭 제거 → 별칭 재조회 → enum 비교**
+────────────────────────────────────────────────────────────────────────────────
+enum 을 강제해도 모델이 항상 정확한 표기를 주지는 않고(4단계 실측: `민수님`), 스키마
+강제만 믿으면 마스터 밖 표기가 그대로 저장된다. 그래서 코드로도 되돌린다. 순서가 핵심이다:
+`tag_options.aliases` 흡수를 **enum 비교보다 먼저** 해야 마스터가 `민수` 인데 모델이
+`민수님`·`김민수` 를 준 경우에 **담당자가 살아남는다.** 순서를 뒤집으면 마스터에 없다는
+이유로 먼저 지워지고, 남은 정규화는 빈 문자열에 적용된다. 존칭을 뗀 뒤 별칭을 한 번 더
+보는 이유는 `김민수님` → `김민수`(별칭) → `민수` 를 살리기 위해서다(`resolve_owner`).
+
+그리고 그럼에도 되돌리지 못한 담당자는 **세지 않고 버리지 않는다.** `SummaryResult.
+dropped_owners` 로 올려 보내 API·UI 가 "N건이 비워졌다"를 보여 준다. 조용히 사라지는 것이
+4단계 심사가 지목한 결함 자체였다.
 """
 
 from __future__ import annotations
@@ -56,6 +64,10 @@ from typing import Callable
 import requests
 
 from app.config import LLM_MODEL, LLM_TIMEOUT_SEC, OLLAMA_URL
+
+# 대조 키는 api·worker 가 공유해야 하므로 `app/` 에 있다 (그쪽 주석 참조).
+# 이 모듈은 여전히 DB·celery 를 모른다 — `app.models` 에서 가져오는 것은 순수 함수 하나뿐이다.
+from app.models import alias_key, strip_invisible
 
 log = logging.getLogger("meetingnote.worker.summarize")
 
@@ -97,6 +109,22 @@ ROLLING_MAX_CHARS = 1500
 FEEDBACK_MAX_ITEMS = 15
 FEEDBACK_MAX_CHARS = 600
 
+# 태그 마스터 나열 상한 (글자).
+#
+#   프롬프트에 마스터를 나열하는 것은 "값은 맞고 카테고리가 틀린" 조합을 줄이는
+#   장치지만(build_prompt 주석), **상한이 없으면 컨텍스트를 조용히 잡아먹는다.**
+#   참석자 60 + 제품 80 + 프로젝트 60 을 등록한 회사에서 나열만 2,000~3,000자가 된다.
+#   예산(8192 토큰 · 4단계 실측 0.52토큰/자)을 글자로 환산하면:
+#       지침 1,400 + 청크 4,000 + 누적요약 1,500 + 되먹임 1,200 ≈ 8,100자 ≈ 4,200토큰
+#       + 출력 1,200토큰 ≈ 5,400토큰 → 남는 여유 ≈ 2,700토큰 ≈ 5,100자
+#   여기에서 안전 여유를 크게 남겨 태그 나열 전체 1,500자(≈780토큰), 카테고리당 600자,
+#   참석자 400자로 묶는다. **Ollama 는 컨텍스트를 넘기면 프롬프트 앞부분(=지침)부터
+#   잘라내므로** 넘겨도 오류가 나지 않고 요약 품질만 무너진다 — 추적이 거의 불가능한
+#   고장이라 상한이 필수다. 잘라낼 때는 반드시 로그를 남긴다(조용한 절단 금지).
+TAG_LIST_MAX_CHARS_PER_CATEGORY = 600
+TAG_LIST_MAX_CHARS_TOTAL = 1500
+OWNER_LIST_MAX_CHARS = 400
+
 # 문장 경계. **글자 수로 문장 중간을 절단하는 것이 요약 품질을 가장 크게 망친다**(PRD 9.1).
 # 전사본은 `worker/transcribe.py` 가 세그먼트를 줄바꿈으로 이어붙인 것이므로 줄 경계가
 # 이미 사실상 문장 경계다. 줄 하나가 너무 길 때만 종결부호로 한 번 더 쪼갠다.
@@ -117,6 +145,16 @@ _LEADING_RE = re.compile(r"^(?:[-*•·]|\d{1,2}[.)])\s+")
 # 마스터가 `민수` 인데 모델이 `민수님` 을 주면 담당자가 조용히 사라진다.
 # 그래서 enum 검증 **전에** 코드로 떼어낸다.
 _HONORIFIC_RE = re.compile(r"\s*(?:님|씨|선생님)$")
+
+# 한자(CJK 통합한자 + 확장 A) 혼입 관측용 (규칙 7). 코드포인트로 판정한다.
+def _CJK_RANGES(ch: str) -> bool:  # noqa: N802 — 상수처럼 쓰는 판정 함수
+    cp = ord(ch)
+    return 0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF
+
+
+# 경고 임계값. 한자 2자 미만이거나 비율이 낮으면 정당한 고유명사일 수 있어 조용히 둔다.
+_CJK_WARN_MIN = 2
+_CJK_WARN_RATIO = 0.15
 
 
 class SummarizeError(Exception):
@@ -141,9 +179,15 @@ class SummaryResult:
     # "요약만 재시도"(7단계)는 전사본에서 처음부터 다시 만든다.
     rolling_summary: str = ""
 
-    # 5단계까지 저장하지 않는다(저장할 테이블이 없다). 수집만 해서 로그로 남긴다.
+    # 자동 태깅 후보 (PRD 10.2). 5단계부터 `worker/tagging.py::classify` 가 마스터와
+    # 대조해 confirmed/suggested 로 가른 뒤 `meeting_tags` 에 저장한다.
     tags_existing: list[dict] = field(default_factory=list)
     tags_new: list[dict] = field(default_factory=list)
+
+    # 별칭·존칭 정규화로도 참석자 마스터에 붙이지 못해 **비워진 담당자 원문**.
+    # 세어서 올려 보내는 것이 5단계 필수 이월 항목("유실 가시화")이다 — 조용히
+    # 사라지면 사용자는 회의록에 담당자가 원래 없었다고 믿는다.
+    dropped_owners: list[str] = field(default_factory=list)
 
     chunk_total: int = 0
     elapsed_sec: float = 0.0
@@ -269,21 +313,52 @@ def _overlap_tail(units: list[str], overlap_chars: int) -> list[str]:
 # ── JSON 스키마 (PRD 9.4) ────────────────────────────────────────────────────
 
 
-def build_schema(owners: list[str] | None = None) -> dict:
+def build_schema(
+    owners: list[str] | None = None,
+    *,
+    tag_categories: list[str] | None = None,
+    tag_values: list[str] | None = None,
+) -> dict:
     """`/api/generate` 의 `format` 에 넣을 JSON 스키마 (PRD 9.4 그대로).
 
     Args:
         owners: 참석자 목록. 주면 `action_items[].owner` 가 **동적 enum** 이 되어
             목록에 없는 이름을 모델이 만들어낼 수 없다(PRD 9.4 환각의 구조적 차단).
-            **5단계에서 태그 마스터의 참석자 카테고리를 여기로 넘긴다.** 4단계에는
-            마스터가 없어 비어 있고, 그때는 자유 문자열을 허용한다 — enum 을 `[""]`
-            하나로 두면 전사에 이름이 또렷하게 나온 액션 아이템의 담당자까지 지워진다.
+            비면 자유 문자열을 허용한다 — enum 을 `[""]` 하나로 두면 전사에 이름이
+            또렷하게 나온 액션 아이템의 담당자까지 지워진다.
+        tag_categories: 활성 카테고리 이름. `tags_existing[].category` 의 enum.
+        tag_values: **모든 카테고리의 활성 항목값을 합친 목록.** `tags_existing[].value`
+            의 enum이다(PRD 9.4 "해당 카테고리 기존 항목").
+
+            PRD 문구는 카테고리별 enum 을 뜻하지만 JSON 스키마로 "category 값에 따라
+            value 의 enum 이 달라진다"를 표현할 수 없다(`oneOf` 로 카테고리 수만큼
+            분기하면 스키마가 항목 수에 비례해 커지고, Ollama 의 문법 강제 비용이
+            그만큼 든다). 그래서 **합집합 enum + 코드 교정**으로 나눴다: 스키마는
+            "마스터에 있는 값" 만 허용하고, 카테고리가 어긋나면
+            `worker/tagging.py::classify` 가 값이 실제로 속한 카테고리로 옮긴다.
+            **환각 차단(값의 출처가 마스터로 고정)은 그대로 지켜지고**, 남는 오차는
+            카테고리 오배치뿐이며 그것은 코드가 결정론적으로 고칠 수 있다.
+
+    두 enum 모두 비어 있으면 4단계와 같은 평문 `string` 으로 되돌린다. 빈 enum(`[]`)은
+    어떤 문자열도 만족시킬 수 없어 모델이 `tags_existing` 항목을 아예 생성하지 못하는데,
+    그 상태는 "태그가 없다"가 아니라 "태그 기능이 고장났다"로 보인다.
     """
     if owners:
         # "" 를 포함시켜 "담당자를 특정할 수 없음"을 모델이 표현할 수 있게 한다.
         owner_schema: dict = {"type": "string", "enum": [*owners, ""]}
     else:
         owner_schema = {"type": "string"}
+
+    tag_category_schema: dict = (
+        {"type": "string", "enum": list(tag_categories)}
+        if tag_categories
+        else {"type": "string"}
+    )
+    tag_value_schema: dict = (
+        {"type": "string", "enum": list(tag_values)}
+        if tag_values
+        else {"type": "string"}
+    )
 
     str_array = {"type": "array", "items": {"type": "string"}}
 
@@ -318,24 +393,28 @@ def build_schema(owners: list[str] | None = None) -> dict:
             },
             "next_agenda": str_array,
             "project_notes": str_array,
-            # 아래 둘은 5단계 태그 체계의 입력이다. 지금은 수집만 하고 저장하지 않는다.
+            # 마스터에 **있는** 값만 고르는 자리 — 동적 enum (PRD 9.4). 5단계부터
+            # `worker/tagging.py` 가 마스터 스냅숏을 여기로 넘긴다.
             "tags_existing": {
                 "type": "array",
                 "items": {
                     "type": "object",
                     "properties": {
-                        "category": {"type": "string"},
-                        "value": {"type": "string"},
+                        "category": tag_category_schema,
+                        "value": tag_value_schema,
                     },
                     "required": ["category", "value"],
                 },
             },
+            # 마스터에 **없는** 새 값을 내보내는 자리이므로 여기는 enum 을 걸지 않는다.
+            # 걸면 신규 제품·프로젝트가 영원히 등록될 수 없다(PRD 10.2 suggested 경로).
+            # 카테고리만 마스터로 고정해 없는 카테고리가 생기는 것을 막는다.
             "tags_new": {
                 "type": "array",
                 "items": {
                     "type": "object",
                     "properties": {
-                        "category": {"type": "string"},
+                        "category": tag_category_schema,
                         "value": {"type": "string"},
                     },
                     "required": ["category", "value"],
@@ -380,7 +459,10 @@ _INSTRUCTIONS = """너는 한국어 회의 녹취록을 회의록으로 정리�
    - 녹취록이 문장 중간에 끊겼거나 설명이 미완인 부분은 결론을 스스로 채우지 않는다.
    - 오인식으로 의심되는 고유명사는 괄호 표기로 확정하지 말고 일반명사로 적는다.
      ("h5 회사" → "국내 오피스 프로그램 회사")
-7. 모든 값은 한국어로 쓴다. 원문 문장을 그대로 길게 옮기지 말고 정리해서 쓴다.
+7. 모든 값은 **한글과 숫자로** 쓴다. 한자·중국어·영문 문장을 섞지 않는다
+   (고유명사의 원표기는 예외 — "PathQuant", "Jira" 처럼 그 이름 자체인 경우만).
+   - "관리 경험"을 "管理经验"으로 적는 식의 혼용을 하지 않는다.
+   - 원문 문장을 그대로 길게 옮기지 말고 정리해서 쓴다.
    - summary_md 불릿과 decisions·next_agenda·project_notes 는 "~함/~임" 개조식으로 쓴다.
    - discussion.detail 은 "~했다/~이다" 평서형으로 통일한다. "~습니다" 체를 쓰지 않는다.
 
@@ -390,7 +472,14 @@ _INSTRUCTIONS = """너는 한국어 회의 녹취록을 회의록으로 정리�
 - summary_md: 지금까지 읽은 전체 회의의 핵심 요약. 마크다운 불릿 3~7개.
 - discussion: 주요 논의를 topic(짧은 제목) + detail(논의 과정과 쟁점)로.
 - decisions / next_agenda / project_notes: 각각 결정 사항 / 다음에 다룰 안건 / 기억해둘 점.
-- tags_existing / tags_new: 회의의 분류(제품, 프로젝트, 회의 유형 등). 확실하지 않으면 비운다."""
+- tags_existing: 아래 "태그 항목" 목록에 **이미 있는** 값만 고른다. 없으면 비운다.
+  - 참석자는 **녹취록에 이름이 실제로 불린 사람만** 고른다. 목록에 있다는 이유로 넣지 않는다.
+  - 제품·프로젝트는 **녹취록에서 그 이름으로 실제 거론된 것만** 고른다.
+    "워드프로세서", "오피스 프로그램" 같은 일반명사를 목록의 제품명으로 바꿔 고르지 않는다.
+  - 전사 오류로 이름이 깨져 보이는 제품은 아무것도 고르지 않는다.
+    규칙 6에 따라 본문에서 일반명사로 적기로 한 대상은 태그에서도 고르지 않는다.
+- tags_new: 목록에 없는 새 제품·프로젝트·회의 유형이 녹취록에 또렷하게 나왔을 때만 쓴다.
+  확실하지 않으면 비운다. 추측으로 만들어내지 않는다."""
 
 
 def _feedback_decision_lines(decisions: list[str] | None) -> list[str]:
@@ -432,6 +521,60 @@ def _feedback_block(head: str, lines: list[str]) -> str | None:
     return f"{head}\n" + "\n".join(f"- {line}" for line in picked)
 
 
+def _clip_values(values: list[str], budget: int, label: str) -> list[str]:
+    """`budget` 글자에 들어가는 만큼만 남긴다. 잘라낸 건수를 **반드시 로그로 남긴다**.
+
+    조용히 자르면 "등록한 항목이 자동 태깅에 안 붙는다"는 재현 어려운 증상이 된다.
+    """
+    picked: list[str] = []
+    total = 0
+    for value in values:
+        extra = len(value) + (2 if picked else 0)  # ", "
+        if picked and total + extra > budget:
+            break
+        picked.append(value)
+        total += extra
+    if len(picked) < len(values):
+        log.warning(
+            "%s 나열이 상한 %d자를 넘어 %d/%d개만 넣는다 — 나머지는 이번 요약에서 "
+            "고를 수 없다(마스터 항목을 정리하거나 비활성화하라)",
+            label,
+            budget,
+            len(picked),
+            len(values),
+        )
+    return picked
+
+
+def clip_tag_options(
+    tag_options: dict[str, list[str]] | None,
+    *,
+    per_category: int = TAG_LIST_MAX_CHARS_PER_CATEGORY,
+    total_budget: int = TAG_LIST_MAX_CHARS_TOTAL,
+) -> dict[str, list[str]] | None:
+    """프롬프트·enum 에 실을 태그 마스터를 예산 안으로 줄인다 (`TAG_LIST_MAX_*` 주석).
+
+    프롬프트 나열과 동적 enum 을 **같은 목록**으로 만든다. 둘이 어긋나면 모델이
+    프롬프트에 없는 값을 enum 에서 고르고, 그 값이 어느 카테고리인지 알 수 없어
+    카테고리 오배치가 늘어난다.
+    """
+    if not tag_options:
+        return tag_options
+    out: dict[str, list[str]] = {}
+    left = total_budget
+    for category, values in tag_options.items():
+        if not values:
+            continue
+        budget = min(per_category, max(0, left))
+        picked = _clip_values(list(values), budget, f"태그 항목({category})")
+        if not picked:
+            log.warning("태그 나열 예산 소진 — 카테고리 %r 을 넣지 못했다", category)
+            continue
+        out[category] = picked
+        left -= sum(len(v) + 2 for v in picked)
+    return out or None
+
+
 def build_prompt(
     chunk_text: str,
     *,
@@ -439,6 +582,7 @@ def build_prompt(
     total: int,
     rolling_summary: str = "",
     owners: list[str] | None = None,
+    tag_options: dict[str, list[str]] | None = None,
     compress_rolling: bool = False,
     collected_decisions: list[str] | None = None,
     collected_actions: list[dict] | None = None,
@@ -450,6 +594,9 @@ def build_prompt(
         total: 전체 청크 수.
         rolling_summary: 앞 청크들이 남긴 누적 요약. 첫 청크에서는 빈 문자열이다.
         owners: 참석자 목록(5단계 주입). 있으면 프롬프트에도 나열해 enum 과 짝을 맞춘다.
+        tag_options: `{카테고리명: [항목값…]}`. 스키마의 동적 enum 과 **같은 마스터**를
+            프롬프트에도 적는다. enum 만으로도 문법은 강제되지만, 모델이 어떤 카테고리에
+            어떤 값이 있는지 모르면 값은 맞고 카테고리가 틀린 조합을 낸다.
         compress_rolling: 앞 청크의 누적요약이 상한을 넘었을 때 True — 압축을 지시한다
             (PRD 9.2 "초과 시 모델에 압축 지시").
         collected_decisions: 앞 청크들에서 **이미 수집한** 결정 문장들. 모델이 같은 것을
@@ -463,6 +610,18 @@ def build_prompt(
             "참석자 목록 (owner 에는 이 이름들 또는 빈 문자열만 쓴다)\n"
             + "\n".join(f"- {name}" for name in owners)
         )
+
+    if tag_options:
+        lines = [
+            f"- {category}: {', '.join(values)}"
+            for category, values in tag_options.items()
+            if values
+        ]
+        if lines:
+            parts.append(
+                "태그 항목 (tags_existing 에는 이 목록에 있는 값만 쓴다)\n"
+                + "\n".join(lines)
+            )
 
     if total > 1:
         parts.append(
@@ -615,8 +774,81 @@ def _norm_key(text: str) -> str:
     return s.casefold()
 
 
+def _warn_cjk(text: str) -> None:
+    """한자·중국어 혼입을 **관측**한다. 지우지는 않는다.
+
+    5단계 실측: `discussion[1].topic = "과거 소프트웨어 개발 일지管理经验"` 이 그대로
+    DB 에 저장되어 UI 에 노출됐다(규칙 7 위반). 제거하지 않는 이유는 `李`·`韓` 처럼
+    한자가 원표기인 정당한 고유명사를 지우면 안 되기 때문이다. 프롬프트 규칙 7 을
+    강화했고, 그 규칙이 지켜지는지 확인할 수 있게 여기서 비율을 로그로 남긴다.
+    """
+    if not text:
+        return
+    cjk = sum(1 for ch in text if _CJK_RANGES(ch))
+    if cjk >= _CJK_WARN_MIN and cjk / len(text) >= _CJK_WARN_RATIO:
+        log.warning(
+            "요약 값에 한자·중국어가 섞였다 (%d/%d자, 규칙 7 위반 의심): %r",
+            cjk,
+            len(text),
+            text[:120],
+        )
+
+
 def _clean_text(text) -> str:
-    return _WS_RE.sub(" ", str(text or "").strip()) if text is not None else ""
+    """표시·대조용 한 줄 문자열. 보이지 않는 문자를 지우고 공백을 접는다.
+
+    비문자열(숫자·None)도 받는다 — 스키마가 문자열을 강제하지만, 모델이 규격을 벗어난
+    값을 준 한 번에 요약 전체를 잃지 않아야 한다.
+    """
+    if text is None or isinstance(text, (list, dict, tuple, set)):
+        return ""
+    cleaned = _WS_RE.sub(" ", strip_invisible(text).strip())
+    _warn_cjk(cleaned)
+    return cleaned
+
+
+def _as_text(value) -> str:
+    """줄바꿈을 **보존하는** 문자열화. 마크다운(`summary_md`)·누적요약에 쓴다.
+
+    `_clean_text` 는 줄바꿈을 공백으로 접으므로 마크다운 불릿이 한 줄로 뭉개진다.
+    여기서는 보이지 않는 문자만 지운다. 목록형 필드는 `_as_list` 가 방어하는데
+    `summary_md`·`rolling_summary` 만 맨손이라 **`{"summary_md": 123}` 한 번에
+    `AttributeError` 로 요약 전체가 FAILED 가 됐다**(실측).
+    """
+    if value is None or isinstance(value, (list, dict, tuple, set)):
+        return ""
+    text = strip_invisible(value).strip()
+    _warn_cjk(text)
+    return text
+
+
+def resolve_owner(raw, aliases: dict[str, str] | None = None) -> str:
+    """담당자 표기를 마스터 표기로 되돌린다 — **별칭 → 존칭 제거 → (호출자의) enum 비교**.
+
+    이 함수는 enum 비교를 하지 않는다. 비교 **직전까지의 정규화**만 담당하고, 마스터
+    소속 여부 판정은 `_dedupe_action_items` 가 한다. 순서를 이 한 곳에 고정해 두는 것이
+    목적이다 — 4단계 심사가 지목한 결함이 정확히 "정규화가 enum 비교 뒤에 있었다"였다.
+
+    존칭을 뗀 뒤 별칭을 한 번 더 본다. 마스터에 별칭이 `민수님` 이 아니라 `김민수` 로만
+    등록된 흔한 경우(`김민수님` → `김민수` → 별칭 → `민수`)를 살리기 위해서다.
+
+    Args:
+        raw: 모델이 준 담당자 문자열.
+        aliases: `{alias_key(별칭 또는 정식값): 정식값}`. `tagging.alias_map` 산출물.
+    """
+    text = _clean_text(raw)
+    if not text:
+        return ""
+
+    table = aliases or {}
+    hit = table.get(alias_key(text))
+    if hit:
+        return hit
+
+    text = _HONORIFIC_RE.sub("", text).strip()
+    if not text:
+        return ""
+    return table.get(alias_key(text)) or text
 
 
 def _dedupe_strings(values: list[str]) -> list[str]:
@@ -658,28 +890,46 @@ def _dedupe_discussion(items: list[dict]) -> list[dict]:
     return out
 
 
-def _dedupe_action_items(items: list[dict], owners: list[str] | None) -> list[dict]:
-    """액션 아이템 중복 제거 + owner 검증.
+def _dedupe_action_items(
+    items: list[dict],
+    owners: list[str] | None,
+    aliases: dict[str, str] | None = None,
+) -> tuple[list[dict], list[str]]:
+    """액션 아이템 중복 제거 + owner 정규화·검증. `(정리된 목록, 비워진 담당자 원문)`.
 
     키는 (내용, 담당자)다. 같은 내용을 두 사람이 맡는 경우가 실제로 있으므로 내용만으로
-    합치지 않는다. `owners` 가 주어졌으면 목록에 없는 이름은 빈 문자열로 되돌린다 —
-    `/api/generate` 의 enum 이 이미 막지만, 담당자 환각은 PRD 16장 인수기준 항목이라
-    스키마 강제에만 의존하지 않는다(5단계에서 이 경로가 실제로 쓰인다).
+    합치지 않는다.
+
+    담당자 처리 순서는 **별칭 → 존칭 제거 → enum 비교**다(`resolve_owner` 가 앞 둘,
+    여기가 마지막). `/api/generate` 의 enum 이 이미 문법으로 막지만, 담당자 환각은
+    PRD 16장 인수기준 항목이라 스키마 강제에만 의존하지 않는다.
+
+    되돌리지 못한 이름은 빈 문자열로 만들되 **원문을 모아서 함께 돌려준다.** 호출자가
+    그것을 저장·표시하고(유실 가시화), 참석자 마스터에 `suggested` 로 올려 사람이 승인
+    한 번으로 다음 재처리부터 유실이 사라지게 한다.
     """
     allowed = {name.strip() for name in owners} if owners else None
     seen: set[tuple[str, str]] = set()
     out: list[dict] = []
+    dropped: list[str] = []
+    dropped_seen: set[str] = set()
     for item in items:
         if not isinstance(item, dict):
             continue
         content = _clean_text(item.get("content"))
         if not content:
             continue
-        # 존칭 제거는 **enum 검증보다 먼저** 해야 의미가 있다. 순서를 바꾸면 `민수님` 이
-        # 마스터에 없다는 이유로 먼저 지워지고, 남은 정규화는 빈 문자열에 적용된다.
-        owner = _HONORIFIC_RE.sub("", _clean_text(item.get("owner")))
+        raw_owner = _clean_text(item.get("owner"))
+        owner = resolve_owner(raw_owner, aliases)
         if allowed is not None and owner and owner not in allowed:
-            log.warning("참석자 목록에 없는 담당자를 비웁니다: %r", owner)
+            log.warning(
+                "참석자 목록에 없는 담당자를 비웁니다: %r (원문 %r)", owner, raw_owner
+            )
+            # 원문 그대로가 아니라 **정규화 결과**를 남긴다. `민수님` 이 아니라 `민수` 를
+            # 참석자 마스터에 제안해야 승인 한 번으로 다음부터 붙는다.
+            if owner not in dropped_seen:
+                dropped_seen.add(owner)
+                dropped.append(owner)
             owner = ""
         due = _clean_text(item.get("due_date"))
         key = (_norm_key(content), _norm_key(owner))
@@ -687,7 +937,7 @@ def _dedupe_action_items(items: list[dict], owners: list[str] | None) -> list[di
             continue
         seen.add(key)
         out.append({"content": content, "owner": owner, "due_date": due})
-    return out
+    return out, dropped
 
 
 def _dedupe_tags(items: list[dict]) -> list[dict]:
@@ -724,7 +974,7 @@ def _clip_rolling(text: str) -> tuple[str, bool]:
     이유는 모델이 지시를 무시했을 때 누적요약이 계속 부풀어 8192 컨텍스트를 먹기
     때문이다. 자를 때는 마지막 문장 경계를 찾아 문장 중간을 끊지 않는다.
     """
-    clean = (text or "").strip()
+    clean = _as_text(text)
     if len(clean) <= ROLLING_MAX_CHARS:
         return clean, False
     head = clean[:ROLLING_MAX_CHARS]
@@ -742,6 +992,8 @@ def refine(
     chunks: list[str],
     *,
     owners: list[str] | None = None,
+    owner_aliases: dict[str, str] | None = None,
+    tag_options: dict[str, list[str]] | None = None,
     on_chunk: ChunkCallback | None = None,
     generate: GenerateFn | None = None,
 ) -> SummaryResult:
@@ -764,7 +1016,12 @@ def refine(
 
     Args:
         chunks: `chunk()` 결과.
-        owners: 참석자 목록(5단계 주입). `build_schema` 의 동적 enum 과 짝을 이룬다.
+        owners: 참석자 목록(태그 마스터의 참석자 카테고리). `build_schema` 의 동적 enum
+            과 짝을 이룬다. 비면 4단계와 같이 자유 문자열을 허용한다.
+        owner_aliases: `{alias_key(별칭): 정식값}` (`tagging.alias_map` 산출물).
+            enum 비교 **전에** 흡수된다.
+        tag_options: `{카테고리명: [항목값…]}`. 프롬프트 나열 + `tags_existing` 의
+            카테고리·값 동적 enum 재료 (PRD 9.4).
         on_chunk: `(k, m, 이 청크 소요초)`. 청크가 끝날 때마다 부른다 — 호출자가 여기서
             `chunk_done` 을 커밋한다. 요약 진행률은 `청크 k/m` 이므로(PRD 6.3) 전사처럼
             시간 기반 스로틀이 필요 없다. 청크당 수십 초~수 분이라 커밋도 그만큼만 일어난다.
@@ -782,7 +1039,29 @@ def refine(
         )
 
     call = generate or (lambda prompt, schema: ollama_generate(prompt, schema))
-    schema = build_schema(owners)
+
+    # 컨텍스트 예산 방어 — 마스터 전량을 그대로 실으면 8192 를 넘겨 **지침부터** 잘린다
+    # (`TAG_LIST_MAX_CHARS_*` 주석). 프롬프트와 enum 이 같은 목록을 보도록 여기서 한 번만
+    # 줄인다.
+    tag_options = clip_tag_options(tag_options)
+    if owners:
+        owners = _clip_values(list(owners), OWNER_LIST_MAX_CHARS, "참석자 목록")
+
+    # 동적 enum 재료. 카테고리 이름과 항목값을 **한 스냅숏에서** 뽑아 스키마와 프롬프트가
+    # 같은 마스터를 보게 한다(PRD 9.4).
+    tag_categories = list(tag_options.keys()) if tag_options else None
+    tag_values: list[str] = []
+    if tag_options:
+        seen_values: set[str] = set()
+        for values in tag_options.values():
+            for value in values:
+                if value in seen_values:
+                    continue
+                seen_values.add(value)
+                tag_values.append(value)
+    schema = build_schema(
+        owners, tag_categories=tag_categories, tag_values=tag_values or None
+    )
     total = len(chunks)
 
     rolling = ""
@@ -805,6 +1084,7 @@ def refine(
             total=total,
             rolling_summary=rolling,
             owners=owners,
+            tag_options=tag_options,
             compress_rolling=compress,
             # 이미 수집한 것을 되먹여 모델이 재출력하지 않게 한다. 중복 제거는 여전히
             # 코드가 하지만(`_dedupe_*`), 문자열 정규화로는 표현이 다른 재출력을 잡을 수
@@ -819,7 +1099,8 @@ def refine(
         last = response
 
         # 누적요약을 다음 호출로 넘긴다. 이것이 refine 의 전부다(PRD D4).
-        rolling, compress = _clip_rolling(response.get("rolling_summary") or rolling)
+        # `_as_text` 를 거쳐야 비문자열 응답 하나에 요약 전체를 잃지 않는다.
+        rolling, compress = _clip_rolling(_as_text(response.get("rolling_summary")) or rolling)
 
         collected_discussion.extend(_as_list(response.get("discussion")))
         collected_decisions.extend(_as_list(response.get("decisions")))
@@ -841,23 +1122,28 @@ def refine(
         if on_chunk is not None:
             on_chunk(idx, total, elapsed)
 
+    action_items, dropped_owners = _dedupe_action_items(
+        collected_actions, owners, owner_aliases
+    )
     result = SummaryResult(
-        summary_md=(last.get("summary_md") or "").strip(),
+        # 비문자열 방어 — 목록형은 `_as_list` 가 막는데 이 필드만 맨손이었다.
+        summary_md=_as_text(last.get("summary_md")),
         discussion=_dedupe_discussion(collected_discussion),
         decisions=_dedupe_strings(collected_decisions),
-        action_items=_dedupe_action_items(collected_actions, owners),
+        action_items=action_items,
         next_agenda=_dedupe_strings(collected_agenda),
         project_notes=_dedupe_strings(collected_notes),
         rolling_summary=rolling,
         tags_existing=_dedupe_tags(collected_tags_existing),
         tags_new=_dedupe_tags(collected_tags_new),
+        dropped_owners=dropped_owners,
         chunk_total=total,
         elapsed_sec=time.monotonic() - started,
         chunk_elapsed_sec=chunk_elapsed,
     )
     log.info(
         "refine 완료 청크=%d %.1f초 요약=%d자 논의=%d 결정=%d 액션=%d 안건=%d 메모=%d "
-        "태그(수집만, 저장은 5단계)=%d+%d",
+        "태그 후보=%d+%d 유실 담당자=%d",
         total,
         result.elapsed_sec,
         len(result.summary_md),
@@ -868,7 +1154,14 @@ def refine(
         len(result.project_notes),
         len(result.tags_existing),
         len(result.tags_new),
+        len(result.dropped_owners),
     )
+    if result.dropped_owners:
+        log.warning(
+            "참석자 마스터에 없어 비워진 담당자 %d건: %s (참석자 카테고리에 suggested 로 남긴다)",
+            len(result.dropped_owners),
+            result.dropped_owners,
+        )
     return result
 
 
@@ -876,6 +1169,8 @@ def summarize(
     text: str,
     *,
     owners: list[str] | None = None,
+    owner_aliases: dict[str, str] | None = None,
+    tag_options: dict[str, list[str]] | None = None,
     on_chunk: ChunkCallback | None = None,
     generate: GenerateFn | None = None,
 ) -> SummaryResult:
@@ -888,4 +1183,11 @@ def summarize(
         CHUNK_TARGET_CHARS,
         CHUNK_OVERLAP_CHARS,
     )
-    return refine(chunks, owners=owners, on_chunk=on_chunk, generate=generate)
+    return refine(
+        chunks,
+        owners=owners,
+        owner_aliases=owner_aliases,
+        tag_options=tag_options,
+        on_chunk=on_chunk,
+        generate=generate,
+    )

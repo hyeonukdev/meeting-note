@@ -438,3 +438,233 @@ a.meeting-title:hover {
   color: var(--text-dim);
   font-size: 14px;
 }
+
+/* ── 태그 (5단계) ──────────────────────────────────────────────────────────
+   기존 .card / .badge / .btn-primary 를 그대로 쓰고, 태그에만 있는 것(칩, 관리 화면의
+   행 레이아웃, 경고 문구)만 여기 추가한다. 색은 :root 변수만 참조한다. */
+
+.site-head-row {
+  display: flex;
+  gap: var(--gap);
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.site-title a {
+  color: inherit;
+}
+
+.site-nav {
+  font-size: 13px;
+  white-space: nowrap;
+  padding-top: 4px;
+}
+
+/* 태그 칩. 확정된 태그는 실선, 제안(suggested)은 **점선 테두리**다 — PRD 10.2 가
+   지정한 구분이며, 색만으로는 "아직 승인 안 됨"이 읽히지 않는다. */
+.chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.chip-sm {
+  padding: 1px 8px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.chip.is-suggested {
+  border-style: dashed;
+  border-color: var(--warn);
+  color: var(--warn);
+  background: transparent;
+}
+
+.chip-note {
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+.chip-button {
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.chip-button.is-on {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.chip-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.meeting-tags {
+  flex-basis: 100%;
+  margin-top: 2px;
+}
+
+.tag-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--gap);
+}
+
+.tag-section-head .card-title {
+  margin-bottom: 0;
+}
+
+.tag-edit-group {
+  margin-top: 12px;
+}
+
+.tag-edit-label {
+  margin: 0 0 6px;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+/* 담당자 유실 경고 (5단계). 오류(--err)가 아니라 경고(--warn)다 — 회의록은 정상
+   저장되었고 사람이 한 번 손보면 되는 상태이기 때문이다. */
+.msg-warn {
+  margin: 12px 0 0;
+  padding: 9px 11px;
+  border: 1px dashed var(--warn);
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--warn);
+}
+
+.msg-warn a {
+  color: inherit;
+  text-decoration: underline;
+}
+
+/* ── 태그 관리 화면 (/settings/tags) ─────────────────────────────────────── */
+
+.tag-category.is-inactive,
+.tag-option-row.is-inactive {
+  opacity: 0.55;
+}
+
+.tag-category-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.tag-category-name {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 0;
+}
+
+.tag-option-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.tag-option-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding: 7px 0;
+  border-top: 1px solid var(--border);
+}
+
+.tag-option-row:first-child {
+  border-top: 0;
+}
+
+.tag-option-value {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-width: 160px;
+  overflow-wrap: anywhere;
+}
+
+.tag-option-aliases {
+  flex: 1;
+  min-width: 120px;
+  font-size: 12px;
+  color: var(--text-faint);
+  overflow-wrap: anywhere;
+}
+
+.tag-option-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.tag-add-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.tag-input {
+  flex: 1;
+  min-width: 140px;
+  padding: 6px 9px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font: inherit;
+  font-size: 13px;
+}
+
+.btn-mini {
+  padding: 4px 10px;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn-mini:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.btn-mini:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn-danger:hover:not(:disabled) {
+  border-color: var(--err);
+  color: var(--err);
+}

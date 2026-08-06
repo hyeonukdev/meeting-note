@@ -1,15 +1,23 @@
 """Pydantic 응답 스키마.
 
-2단계의 3개 응답 + 4단계의 상세(`GET /api/meetings/{id}`)·수정(`PATCH`)을 둔다.
-태그 필드(PRD 12장 "목록·상세 … 태그 포함")는 태그 테이블이 생기는 5단계에서 추가한다 —
-지금 넣으면 항상 빈 배열이라 UI 가 "태그가 없다"와 "태그 기능이 없다"를 구분할 수 없다.
+2단계의 3개 응답 + 4단계의 상세(`GET /api/meetings/{id}`)·수정(`PATCH`)
++ 5단계의 태그 마스터 CRUD·회의 태그(PRD 12장 "목록·상세 … 태그 포함").
 """
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from app.models import (
+    KIND_MULTI,
+    TAG_KINDS,
+    TAG_STATUS_CONFIRMED,
+    TAG_STATUSES,
+    strip_invisible,
+)
 
 
 class MeetingCreated(BaseModel):
@@ -17,6 +25,25 @@ class MeetingCreated(BaseModel):
 
     meeting_id: int
     task_id: str | None = None
+
+
+class MeetingTagOut(BaseModel):
+    """회의에 붙은 태그 1건 (PRD 11장 `meeting_tags` + 표시에 필요한 마스터 정보).
+
+    `option_id` 하나로 마스터 행을 가리키지만, 화면이 카테고리별로 묶어 그리려면
+    카테고리 이름과 `kind` 가 필요하다. 태그 수는 회의당 한 자릿수라 조인 비용보다
+    화면이 마스터를 따로 부르지 않는 이득이 크다.
+    """
+
+    option_id: int
+    category_id: int
+    category: str
+    kind: str = KIND_MULTI
+    value: str
+    # 'llm' | 'human' — human 은 재처리가 덮어쓰지 않는다 (PRD 10.2).
+    source: str = "llm"
+    # 'confirmed' | 'suggested' — suggested 는 UI 에서 점선 + 승인/거절 (PRD 10.2).
+    status: str = "confirmed"
 
 
 class MeetingListItem(BaseModel):
@@ -35,6 +62,7 @@ class MeetingListItem(BaseModel):
     queue_pos: int | None = None
     error: str | None = None
     created_at: datetime
+    tags: list[MeetingTagOut] = Field(default_factory=list)
 
 
 class MeetingListPage(BaseModel):
@@ -102,6 +130,9 @@ class SummaryOut(BaseModel):
     next_agenda: list[str] = Field(default_factory=list)
     project_notes: list[str] = Field(default_factory=list)
     edited: bool = False
+    # 참석자 마스터에 없어 **비워진** 담당자 원문. 조용히 사라지면 사용자는 회의록에
+    # 담당자가 원래 없었다고 믿는다 — 상세 화면이 이 값으로 경고를 띄운다(5단계 이월).
+    owner_dropped: list[str] = Field(default_factory=list)
     updated_at: datetime | None = None
 
 
@@ -148,6 +179,7 @@ class MeetingDetail(BaseModel):
     summary: SummaryOut | None = None
     transcript: TranscriptOut | None = None
     action_items: list[ActionItemOut] = Field(default_factory=list)
+    tags: list[MeetingTagOut] = Field(default_factory=list)
 
 
 # ── 수정 (PATCH · 4단계) ─────────────────────────────────────────────────────
@@ -185,3 +217,156 @@ class MeetingPatch(BaseModel):
     # 체크박스가 붙는 Phase 2 몫이다 — 지금 id 를 노출하고 부분 갱신까지 만들면 UI 없이
     # 검증할 수 없는 경로가 늘어난다.
     action_items: list[ActionItemPatch] | None = None
+
+
+# ── 태그 마스터 CRUD (PRD 12장 · 5단계) ──────────────────────────────────────
+
+
+_NAME_WS_RE = re.compile(r"\s+")
+
+
+def _clean_name(value: str) -> str:
+    """카테고리·항목 이름 정리. **보이지 않는 문자를 먼저 지운다.**
+
+    `str.strip()` 만으로는 `\\x00` 이 남아 검증을 통과하고, 그 값이 psycopg 에서
+    `DataError` 가 되어 **라우터의 `IntegrityError` 핸들러를 지나쳐 500** 이 된다
+    (실측: `POST /api/tag-options {"value":"a\\x00b"}`). 제로폭 문자만 있는 값
+    (`"\\u200b"`)도 여기서 빈 이름으로 판정되어 거부된다.
+
+    줄바꿈·연속 공백도 한 칸으로 접는다. 이름은 한 줄로 표시되는 값이다.
+    """
+    name = _NAME_WS_RE.sub(" ", strip_invisible(value).strip())
+    if not name:
+        raise ValueError("이름은 비울 수 없습니다.")
+    return name
+
+
+class TagOptionOut(BaseModel):
+    """항목 1개 (PRD 11장 `tag_options`)."""
+
+    id: int
+    category_id: int
+    value: str
+    aliases: list[str] = Field(default_factory=list)
+    active: bool = True
+    # 저장은 됐지만 사람이 알아야 하는 사실. **목록 조회에서는 항상 비어 있고**
+    # 추가·수정 응답에만 담긴다. 지금 담기는 것은 별칭 충돌 하나다: 같은 카테고리에
+    # `Word`/`word` 처럼 정규화 키가 겹치는 항목이 있으면 뒤엣것은 **어떤 표기로도
+    # 자동 태깅에 붙지 않는다**(`worker/tagging.py::alias_map` 이 먼저 등록된 쪽만
+    # 남긴다). 로그에만 남기면 등록한 사람은 영원히 모른다.
+    warnings: list[str] = Field(default_factory=list)
+
+
+class TagCategoryOut(BaseModel):
+    """카테고리 1개 + 그 항목 전부 (PRD 11장 `tag_categories`).
+
+    항목을 함께 실어 보낸다. `/settings/tags` 는 한 페이지에서 카테고리·항목을 모두
+    다루므로(PRD 10.2) 화면이 카테고리 수만큼 요청을 더 보내게 만들 이유가 없다.
+    """
+
+    id: int
+    name: str
+    kind: str = KIND_MULTI
+    sort: int | None = 0
+    active: bool = True
+    options: list[TagOptionOut] = Field(default_factory=list)
+    # 위 `TagOptionOut.warnings` 와 같은 용도. `kind` 를 multi → single 로 바꿀 때
+    # **이미 이 카테고리 태그를 2개 이상 가진 회의**가 있으면 그 회의의 태그 편집기가
+    # 400 으로 막히므로(하나만 지정 가능), 몇 건이 영향을 받는지 알려 준다.
+    warnings: list[str] = Field(default_factory=list)
+
+
+class TagCategoryCreate(BaseModel):
+    name: str
+    kind: str = KIND_MULTI
+    sort: int | None = 0
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, v: str) -> str:
+        return _clean_name(v)
+
+    @field_validator("kind")
+    @classmethod
+    def _kind(cls, v: str) -> str:
+        if v not in TAG_KINDS:
+            raise ValueError(f"kind 는 {TAG_KINDS} 중 하나여야 합니다.")
+        return v
+
+
+class TagCategoryPatch(BaseModel):
+    """준 필드만 덮는다. `active=false` 가 비활성화(PRD 16장 인수기준)다."""
+
+    name: str | None = None
+    kind: str | None = None
+    sort: int | None = None
+    active: bool | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, v: str | None) -> str | None:
+        return _clean_name(v) if v is not None else None
+
+    @field_validator("kind")
+    @classmethod
+    def _kind(cls, v: str | None) -> str | None:
+        if v is not None and v not in TAG_KINDS:
+            raise ValueError(f"kind 는 {TAG_KINDS} 중 하나여야 합니다.")
+        return v
+
+
+class TagOptionCreate(BaseModel):
+    category_id: int
+    value: str
+    # 별칭. enum 비교 **전에** 흡수된다 (PRD 11장 `aliases`, worker/tagging.py).
+    aliases: list[str] = Field(default_factory=list)
+
+    @field_validator("value")
+    @classmethod
+    def _value(cls, v: str) -> str:
+        return _clean_name(v)
+
+
+class TagOptionPatch(BaseModel):
+    value: str | None = None
+    aliases: list[str] | None = None
+    active: bool | None = None
+
+    @field_validator("value")
+    @classmethod
+    def _value(cls, v: str | None) -> str | None:
+        return _clean_name(v) if v is not None else None
+
+
+class MeetingTagPut(BaseModel):
+    """PUT 본문의 태그 1건."""
+
+    option_id: int
+    # 'confirmed' = 사람이 확정한 것. 'suggested' = 아직 판단하지 않은 LLM 제안을
+    # **그대로 남긴다**는 뜻이다.
+    status: str = TAG_STATUS_CONFIRMED
+
+    @field_validator("status")
+    @classmethod
+    def _status(cls, v: str) -> str:
+        if v not in TAG_STATUSES:
+            raise ValueError(f"status 는 {TAG_STATUSES} 중 하나여야 합니다.")
+        return v
+
+
+class MeetingTagsPut(BaseModel):
+    """PUT /api/meetings/{id}/tags — 태그 지정·승인·거절 (PRD 12장).
+
+    **주는 목록이 곧 이 회의의 최종 태그 집합**이다(PUT 의 의미).
+      - 지정·승인 = `status='confirmed'` 로 포함 → `source='human'` 으로 저장되고,
+        비활성 항목이면 마스터에 등록된다(`active=True` — PRD 10.2 "승인 시 등록")
+      - 거절 = 목록에서 **뺀다**
+      - 아직 판단하지 않은 제안 = `status='suggested'` 로 그대로 포함 →
+        `source='llm'` 을 유지한다
+
+    `status` 를 항목마다 받는 이유는 하나다. 제안이 2건일 때 그중 하나만 승인해도
+    **나머지 제안이 함께 확정되거나 함께 사라지면 안 된다.** 상태 없는 id 목록으로는
+    "확정"과 "아직 판단 안 함"을 구분할 방법이 없다.
+    """
+
+    tags: list[MeetingTagPut] = Field(default_factory=list)

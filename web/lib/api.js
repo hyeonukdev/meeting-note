@@ -33,6 +33,27 @@ export function isActive(status) {
   return !isTerminal(status);
 }
 
+/**
+ * FastAPI 422 의 `detail` 은 **배열**이다 (`[{loc, msg, type}, …]`).
+ * `new Error(배열)` 은 화면에 `[object Object]` 로 나와 사용자가 무엇이 틀렸는지 알 수 없다.
+ */
+function detailToText(detail) {
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    return detail
+      .map((d) => {
+        if (typeof d === 'string') return d;
+        const where = Array.isArray(d?.loc) ? d.loc.slice(1).join('.') : '';
+        const msg = d?.msg || JSON.stringify(d);
+        return where ? `${where}: ${msg}` : msg;
+      })
+      .filter(Boolean)
+      .join(' / ');
+  }
+  if (detail && typeof detail === 'object') return JSON.stringify(detail);
+  return '';
+}
+
 /** 응답 본문에서 사람이 읽을 오류 메시지를 뽑는다. FastAPI 는 {detail}, Caddy 는 평문. */
 async function errorMessage(res) {
   const fallback = `요청이 실패했습니다 (HTTP ${res.status})`;
@@ -41,7 +62,7 @@ async function errorMessage(res) {
     if (!text) return fallback;
     try {
       const body = JSON.parse(text);
-      return body.detail || fallback;
+      return detailToText(body.detail) || fallback;
     } catch {
       return text.slice(0, 200) || fallback;
     }
@@ -50,9 +71,19 @@ async function errorMessage(res) {
   }
 }
 
+/**
+ * HTTP 상태를 실은 Error. 호출자가 404 를 다른 실패와 구분해야 하기 때문이다 —
+ * 삭제된 회의를 계속 2초마다 폴링하는 화면을 만들지 않으려면 상태 코드가 필요하다.
+ */
+async function httpError(res) {
+  const err = new Error(await errorMessage(res));
+  err.status = res.status;
+  return err;
+}
+
 async function getJson(path) {
   const res = await fetch(`${API_BASE}${path}`, { cache: 'no-store' });
-  if (!res.ok) throw new Error(await errorMessage(res));
+  if (!res.ok) throw await httpError(res);
   return res.json();
 }
 
@@ -62,8 +93,16 @@ async function sendJson(path, method, body) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  if (!res.ok) throw new Error(await errorMessage(res));
+  if (!res.ok) throw await httpError(res);
+  // 204(삭제)는 본문이 없다. res.json() 을 부르면 던진다.
+  if (res.status === 204) return null;
   return res.json();
+}
+
+async function del(path) {
+  const res = await fetch(`${API_BASE}${path}`, { method: 'DELETE' });
+  if (!res.ok) throw await httpError(res);
+  return null;
 }
 
 /**
@@ -107,7 +146,7 @@ export function uploadMeeting({ file, title, tagsDraft, onProgress }) {
       // 413 은 Caddy(request_body 300MB)나 api 어느 쪽에서도 올 수 있다.
       let detail = '';
       try {
-        detail = JSON.parse(xhr.responseText).detail || '';
+        detail = detailToText(JSON.parse(xhr.responseText).detail);
       } catch {
         detail = (xhr.responseText || '').slice(0, 200);
       }
@@ -157,4 +196,61 @@ export function fetchMeeting(id) {
  */
 export function patchMeeting(id, patch) {
   return sendJson(`/meetings/${id}`, 'PATCH', patch);
+}
+
+// ── 태그 (5단계) ───────────────────────────────────────────────────────────
+//
+// 태그 마스터 CRUD 는 `/settings/tags` 한 페이지가 전부 쓴다(PRD 10.2). 목록 응답에
+// 항목까지 함께 오므로 카테고리 수만큼 요청을 더 보내지 않는다.
+
+/**
+ * 카테고리 + 항목 전부 → [{id, name, kind, sort, active, options: [...]}]
+ *
+ * @param {{includeInactive?: boolean}} [opts]
+ *   기본 true(관리 화면). 태그를 **고르는** 화면은 false 로 불러 비활성 항목을 숨긴다.
+ */
+export function listTagCategories({ includeInactive = true } = {}) {
+  const qs = new URLSearchParams({ include_inactive: String(includeInactive) });
+  return getJson(`/tag-categories?${qs.toString()}`);
+}
+
+export function createTagCategory(body) {
+  return sendJson('/tag-categories', 'POST', body);
+}
+
+export function patchTagCategory(id, body) {
+  return sendJson(`/tag-categories/${id}`, 'PATCH', body);
+}
+
+export function deleteTagCategory(id) {
+  return del(`/tag-categories/${id}`);
+}
+
+export function createTagOption(body) {
+  return sendJson('/tag-options', 'POST', body);
+}
+
+export function patchTagOption(id, body) {
+  return sendJson(`/tag-options/${id}`, 'PATCH', body);
+}
+
+export function deleteTagOption(id) {
+  return del(`/tag-options/${id}`);
+}
+
+/**
+ * 회의 태그 지정·승인·거절 → 갱신된 상세.
+ *
+ * **주는 목록이 곧 최종 집합**이다.
+ *   - 지정·승인 → `{option_id, status:'confirmed'}` 로 포함 (서버가 `source='human'`)
+ *   - 거절     → 목록에서 뺀다
+ *   - 아직 판단 안 한 제안 → `{option_id, status:'suggested'}` 로 그대로 포함
+ *
+ * 확정한 것만 `human` 이 되므로 제안 하나를 승인해도 나머지 제안이 함께 확정되지 않는다.
+ *
+ * @param {number} id
+ * @param {{option_id: number, status?: string}[]} tags
+ */
+export function putMeetingTags(id, tags) {
+  return sendJson(`/meetings/${id}/tags`, 'PUT', { tags });
 }

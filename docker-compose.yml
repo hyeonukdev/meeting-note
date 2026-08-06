@@ -80,6 +80,11 @@ services:
       - audio-data:/data/audio
       - hf-cache:/root/.cache/huggingface
       - model-cache:/root/.cache/torch
+      # 회귀 테스트(pytest)를 이미지 재빌드 없이 돌리기 위한 읽기 전용 마운트.
+      # worker 이미지에만 app/ 과 worker/ 가 함께 있어 둘을 한 자리에서 검증할 수 있다.
+      # 실행: docker compose exec worker pip install pytest
+      #       docker compose exec worker python -m pytest /srv/tests -q
+      - ./api/tests:/srv/tests:ro
     depends_on:
       db: { condition: service_healthy }
       valkey: { condition: service_started }

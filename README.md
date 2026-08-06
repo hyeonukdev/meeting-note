@@ -97,6 +97,18 @@ docker compose restart api web
 docker compose down                    # 볼륨은 유지된다
 ```
 
+### 회귀 테스트
+
+Ollama·GPU를 쓰지 않고 순수 함수와 DB만 검증한다(테스트 DB `notes_test`는 자동 생성되며
+운영 DB `notes`를 건드리지 않는다).
+
+```bash
+docker compose exec worker pip install pytest pydantic   # 최초 1회, 이미지 재빌드 없음
+docker compose exec worker python -m pytest /srv/tests -q
+```
+
+자세한 사정은 `api/tests/conftest.py` 첫머리에 있다.
+
 이 프로젝트의 compose 명령은 **반드시 이 디렉터리에서** 실행한다. 같은 호스트에서 사내 RAG
 스택(`rag-api`, `rag-ingest`, `docs-admin`, `mcp-rag-bridge`, `open-webui`, `rag-postgres`)이
 운영 중이므로 `docker system prune`·`docker volume prune` 같은 전역 정리 명령은 쓰지 않는다.

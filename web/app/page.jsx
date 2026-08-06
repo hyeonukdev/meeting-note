@@ -1,12 +1,19 @@
 'use client';
 
-// 파일 업로드 + 목록 + 상태 폴링 (2단계) + 상세 링크 (4단계).
+// 파일 업로드 + 목록 + 상태 폴링 (2단계) + 상세 링크 (4단계) + 태그 draft·칩 (5단계).
 // 녹음 버튼(MediaRecorder + IndexedDB + 60분 자동 종료)은 6단계에서 업로드 카드 위에 붙는다.
 
 import Link from 'next/link';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import { LIST_POLL_MS, STATUS_LABEL, isActive, listMeetings, uploadMeeting } from '../lib/api';
+import {
+  LIST_POLL_MS,
+  STATUS_LABEL,
+  isActive,
+  listMeetings,
+  listTagCategories,
+  uploadMeeting,
+} from '../lib/api';
 
 // 배지 색 그룹. 상태마다 색을 만들지 않고 4가지로 묶는다.
 function badgeKind(status) {
@@ -57,10 +64,19 @@ function formatDateTime(iso) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+// 한 페이지 크기 (keyset 페이지네이션 — PRD 12장 `GET /api/meetings?limit&cursor`).
+const PAGE_SIZE = 20;
+
 export default function Home() {
   const [meetings, setMeetings] = useState([]);
   const [loaded, setLoaded] = useState(false);
   const [listError, setListError] = useState('');
+  // 다음 페이지 커서. null 이면 마지막 페이지다.
+  const [nextCursor, setNextCursor] = useState(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  // "더 보기"를 한 번이라도 눌렀는가. 5초 폴링이 목록을 첫 페이지로 되돌려
+  // **더 보기가 5초마다 접히는** 것을 막기 위한 구분이다.
+  const pagedRef = useRef(false);
 
   const [file, setFile] = useState(null);
   const [title, setTitle] = useState('');
@@ -69,10 +85,31 @@ export default function Home() {
   const [formError, setFormError] = useState('');
   const fileInputRef = useRef(null);
 
+  // 태그 draft (PRD 10.3) — 분석 전에 미리 지정하는 값. `{카테고리명: [값…]}` 로 들고
+  // 있다가 업로드 multipart 에 함께 보낸다. 고아 레코드를 만들지 않는 가장 단순한 방식이다.
+  const [tagMaster, setTagMaster] = useState([]);
+  const [draft, setDraft] = useState({});
+
+  /**
+   * **첫 페이지만** 다시 읽는다 (초기 로드 + 5초 폴링).
+   *
+   * 이미 "더 보기"로 뒤 페이지를 펼쳐 두었다면 그 뒤쪽은 건드리지 않고 앞부분만
+   * 갈아 끼운다. 통째로 교체하면 폴링이 5초마다 목록을 접어 버린다.
+   */
   const refresh = useCallback(async () => {
     try {
-      const page = await listMeetings({ limit: 20 });
-      setMeetings(page.items || []);
+      const page = await listMeetings({ limit: PAGE_SIZE });
+      const fresh = page.items || [];
+      if (!pagedRef.current) {
+        setMeetings(fresh);
+        setNextCursor(page.next_cursor ?? null);
+      } else {
+        const oldest = fresh.length ? fresh[fresh.length - 1].id : null;
+        setMeetings((prev) => [
+          ...fresh,
+          ...(oldest === null ? prev : prev.filter((m) => m.id < oldest)),
+        ]);
+      }
       setListError('');
     } catch (err) {
       setListError(err.message);
@@ -81,9 +118,56 @@ export default function Home() {
     }
   }, []);
 
+  /** 다음 페이지를 이어 붙인다. 커서는 마지막으로 받은 행의 id 다(keyset). */
+  const loadMore = useCallback(async () => {
+    if (nextCursor == null || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const page = await listMeetings({ limit: PAGE_SIZE, cursor: nextCursor });
+      pagedRef.current = true;
+      setMeetings((prev) => {
+        const seen = new Set(prev.map((m) => m.id));
+        return [...prev, ...(page.items || []).filter((m) => !seen.has(m.id))];
+      });
+      setNextCursor(page.next_cursor ?? null);
+      setListError('');
+    } catch (err) {
+      setListError(err.message);
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [nextCursor, loadingMore]);
+
   useEffect(() => {
     refresh();
   }, [refresh]);
+
+  // 태그 마스터는 한 번만 읽는다. 고르는 화면이므로 비활성 항목은 숨긴다.
+  // 실패해도 업로드는 막지 않는다 — 태그는 분석 후 상세에서도 지정할 수 있다(PRD 10.3).
+  useEffect(() => {
+    listTagCategories({ includeInactive: false })
+      .then((data) => setTagMaster(data || []))
+      .catch(() => setTagMaster([]));
+  }, []);
+
+  function toggleDraft(category, value) {
+    setDraft((prev) => {
+      const current = prev[category.name] || [];
+      if (current.includes(value)) {
+        return { ...prev, [category.name]: current.filter((v) => v !== value) };
+      }
+      // 단일 선택 카테고리는 마지막에 고른 것 하나만 남긴다 (PRD 10.2 kind).
+      return { ...prev, [category.name]: category.kind === 'single' ? [value] : [...current, value] };
+    });
+  }
+
+  function draftPayload() {
+    const out = [];
+    Object.entries(draft).forEach(([category, values]) => {
+      (values || []).forEach((value) => out.push({ category, value }));
+    });
+    return out;
+  }
 
   // 처리 중인 회의가 하나라도 있을 때만 5초 폴링한다.
   // 전부 DONE/FAILED 면 폴링을 멈춘다 (PRD 6.3) — 아무도 안 보는 화면이 DB 를 때리지 않게.
@@ -105,10 +189,10 @@ export default function Home() {
     setUploading(true);
     setUploadPct(0);
     try {
-      // tagsDraft 는 6단계 녹음 UI 가 채운다(PRD 10.3). 서버 저장은 5단계.
-      await uploadMeeting({ file, title, onProgress: setUploadPct });
+      await uploadMeeting({ file, title, tagsDraft: draftPayload(), onProgress: setUploadPct });
       setFile(null);
       setTitle('');
+      setDraft({});
       if (fileInputRef.current) fileInputRef.current.value = '';
       await refresh();
     } catch (err) {
@@ -147,11 +231,51 @@ export default function Home() {
               id="meeting-title"
               type="text"
               value={title}
-              placeholder="비우면 날짜로 자동 생성됩니다"
+              placeholder="비우면 날짜 + 회의 유형으로 자동 생성됩니다"
               disabled={uploading}
               onChange={(e) => setTitle(e.target.value)}
             />
           </div>
+
+          {/* 태그 draft (PRD 10.3). 항목이 등록된 카테고리만 보여 준다 — 비어 있는
+              카테고리(참석자·제품 등 첫 사용 시)까지 그리면 고를 것 없는 줄만 늘어난다. */}
+          {tagMaster.some((c) => c.options && c.options.length) ? (
+            <div className="field">
+              <label>태그</label>
+              {tagMaster
+                .filter((category) => category.options && category.options.length)
+                .map((category) => (
+                  <div key={category.id} className="tag-edit-group">
+                    <p className="tag-edit-label">{category.name}</p>
+                    <div className="chip-row">
+                      {category.options.map((option) => {
+                        const on = (draft[category.name] || []).includes(option.value);
+                        return (
+                          <button
+                            key={option.id}
+                            type="button"
+                            className={`chip chip-button${on ? ' is-on' : ''}`}
+                            aria-pressed={on}
+                            disabled={uploading}
+                            onClick={() => toggleDraft(category, option.value)}
+                          >
+                            {option.value}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              <p className="hint">
+                여기서 고른 값은 사람이 지정한 태그로 저장되어 자동 태깅이 덮어쓰지 않습니다.
+              </p>
+            </div>
+          ) : (
+            <p className="hint">
+              <Link href="/settings/tags">태그 관리</Link>에서 항목을 등록하면 업로드 전에
+              태그를 지정할 수 있습니다.
+            </p>
+          )}
 
           <div className="actions">
             <button type="submit" className="btn-primary" disabled={uploading || !file}>
@@ -209,10 +333,35 @@ export default function Home() {
                   <span style={{ width: `${m.progress_pct ?? 0}%` }} />
                 </div>
               ) : null}
+              {/* 태그 (PRD 12장 "목록 … 태그 포함"). 목록은 읽기 전용이며 제안
+                  (suggested)은 점선으로 구분만 한다 — 승인·거절은 상세에서 한다. */}
+              {m.tags && m.tags.length ? (
+                <div className="chip-row meeting-tags">
+                  {m.tags.map((tag) => (
+                    <span
+                      key={tag.option_id}
+                      className={`chip chip-sm${tag.status === 'suggested' ? ' is-suggested' : ''}`}
+                      title={`${tag.category}${tag.status === 'suggested' ? ' (제안)' : ''}`}
+                    >
+                      {tag.value}
+                    </span>
+                  ))}
+                </div>
+              ) : null}
               {m.status === 'FAILED' && m.error ? <p className="msg-error">{m.error}</p> : null}
             </li>
           ))}
         </ul>
+
+        {/* keyset 페이지네이션. 이것이 없으면 21번째 회의부터 화면에서 접근할 수
+            없다 — API 는 커서를 주는데 화면이 쓰지 않았다. */}
+        {nextCursor != null ? (
+          <div className="actions">
+            <button type="button" className="btn-mini" disabled={loadingMore} onClick={loadMore}>
+              {loadingMore ? '불러오는 중…' : '더 보기'}
+            </button>
+          </div>
+        ) : null}
       </section>
     </>
   );
