@@ -55,6 +55,7 @@ from app.models import (
     STATUS_TRANSCRIBED,
     STATUS_TRANSCRIBING,
     Meeting,
+    audio_file_path,
     is_audio_expired,
 )
 from worker.audio import WAV_SUFFIX
@@ -191,7 +192,6 @@ def expire_audio(session, now: datetime | None = None, audio_dir: str | Path = A
     """
     result = CleanupResult()
     now = now or datetime.now(timezone.utc)
-    base = Path(audio_dir)
 
     rows = session.execute(
         select(Meeting).where(
@@ -211,7 +211,15 @@ def expire_audio(session, now: datetime | None = None, audio_dir: str | Path = A
         ):
             log.warning("만료 판정 불일치 — 건너뛴다 meeting_id=%s", meeting.id)
             continue
-        freed = _unlink(base / meeting.audio_key)
+        # **경로 조립은 api 와 같은 헬퍼로 한다** (8단계 이월 — 7단계 spec).
+        # 예전에는 여기만 `base / meeting.audio_key` 로 basename 가드를 거치지 않았다.
+        # 도달 불가한 경로였지만, 실제로 지우는 쪽에만 가드가 없는 비대칭은
+        # "모르면 지우지 않는다"를 표방하는 이 모듈에서 그 자체로 결함이다.
+        target = audio_file_path(meeting.audio_key, audio_dir)
+        if target is None:
+            log.warning("audio_key 가 비어 있다 — 건너뛴다 meeting_id=%s", meeting.id)
+            continue
+        freed = _unlink(target)
         meeting.audio_deleted_at = now
         result.audio_deleted += 1
         result.audio_bytes_freed += freed

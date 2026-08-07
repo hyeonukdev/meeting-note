@@ -26,3 +26,8 @@
 
 # Claude Code 임시 파일
 .claude/settings.local.json.tmp.*
+
+# 프런트엔드 회귀 하네스가 만드는 것 (8단계에 저장소로 편입)
+web/node_modules/
+web/tests/build/
+web/.next/

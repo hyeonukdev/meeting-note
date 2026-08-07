@@ -425,6 +425,22 @@ a.meeting-title:hover {
   padding-top: 2px;
 }
 
+/* 화자 라벨 (8단계). 폭을 고정해 본문 왼쪽 정렬이 화자마다 흔들리지 않게 한다.
+   라벨은 **보조 정보**이므로(PRD 17장) 본문보다 흐린 색을 쓴다 — 시선이 먼저 가면
+   부정확한 라벨을 사실처럼 읽는다. */
+.seg-speaker {
+  flex: none;
+  width: 3.6em;
+  color: var(--text-faint);
+  font-size: 12px;
+  padding-top: 2px;
+}
+
+/* 앞 줄과 같은 화자면 자리만 지키고 글자는 감춘다(한 사람이 이어 말하는 구간). */
+.seg-speaker.is-same {
+  visibility: hidden;
+}
+
 .seg-text {
   color: var(--text-dim);
   overflow-wrap: anywhere;

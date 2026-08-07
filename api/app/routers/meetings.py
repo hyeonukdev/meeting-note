@@ -81,6 +81,7 @@ from app.models import (
     alias_key,
     audio_available,
     audio_days_left,
+    audio_file_path,
     auto_title,
     is_audio_upload,
     today_kst,
@@ -120,6 +121,10 @@ LIST_LIMIT_MAX = 100
 # 스트리밍 청크. 64KB 는 파일 하나를 붙잡는 동안 메모리를 거의 쓰지 않으면서
 # syscall 횟수도 적당하다. 120분 원본이 수백 MB 라 통째로 읽는 선택지는 없다.
 _STREAM_CHUNK = 64 * 1024
+
+# 오디오 응답의 브라우저 캐시 수명(초). 1시간이면 한 번의 회의록 검토 세션(재생·되감기·
+# 구간 확인) 동안 재전송이 사라지고, 7일 보관 정책과도 충돌하지 않는다.
+_AUDIO_CACHE_SEC = 3600
 
 # **처리 중**이라 재시도·삭제를 받으면 안 되는 상태.
 #
@@ -220,13 +225,10 @@ def _tags_of(session: Session, meeting_ids: list[int]) -> dict[int, list[Meeting
 def _audio_path(meeting: Meeting) -> Path | None:
     """이 회의의 원본 경로. 키가 없으면 None.
 
-    `os.path.basename` 을 거친다 — `audio_key` 는 우리가 만든 값이지만(`00000061.webm`),
-    경로 조립 지점에서 한 번 더 잘라 두면 나중에 누가 키를 손으로 넣어도
-    `../../etc/…` 가 되지 않는다.
+    조립은 `app.models.audio_file_path` 한 곳에서만 한다 — 지우는 쪽(`worker/cleanup.py`)과
+    **같은 basename 가드**를 쓰기 위해서다(8단계 이월, 그쪽 함수 주석에 사유가 있다).
     """
-    if not meeting.audio_key:
-        return None
-    return Path(AUDIO_DIR) / os.path.basename(meeting.audio_key)
+    return audio_file_path(meeting.audio_key, AUDIO_DIR)
 
 
 def _audio_fields(meeting: Meeting, *, check_file: bool = False) -> dict:
@@ -328,6 +330,7 @@ def _detail(session: Session, meeting: Meeting) -> MeetingDetail:
         reviewed=meeting.reviewed,
         stt_model=meeting.stt_model,
         llm_model=meeting.llm_model,
+        diarization_backend=meeting.diarization_backend,
         proc_sec=meeting.proc_sec,
         created_at=meeting.created_at,
         updated_at=meeting.updated_at,
@@ -953,11 +956,25 @@ def _clear_edit_guard(session: Session, meeting: Meeting, force: bool) -> bool:
     return True
 
 
-def _queue(session: Session, meeting: Meeting, task_name: str, status: str) -> str:
+def _queue(
+    session: Session,
+    meeting: Meeting,
+    task_name: str,
+    status: str,
+    *,
+    restore_edited: bool = False,
+) -> str:
     """상태를 되돌리고 큐에 넣는다. 재시도 두 엔드포인트의 공통 꼬리.
 
     커밋을 **큐잉보다 먼저** 한다. 순서를 뒤집으면 워커가 아직 옛 상태(DONE/FAILED)인
     레코드를 집어 재배달 가드에 걸려 조용히 아무것도 하지 않는다.
+
+    Args:
+        restore_edited: `_clear_edit_guard` 가 이번 요청에서 사람 수정 보호를 실제로
+            풀었는가. **큐잉이 실패하면 그 동의를 되돌린다** (8단계 이월 — 7단계 spec).
+            예전에는 브로커 장애로 503 이 나도 `edited=False` 가 남아, 다음 재시도가
+            **경고 없이** 사람이 고친 요약을 덮었다. 요약 본문은 그대로라 유실은
+            아니지만, 7단계가 두 겹으로 막은 경로에 뚫린 구멍이었다.
     """
     meeting.status = status
     meeting.progress_pct = 0
@@ -972,6 +989,14 @@ def _queue(session: Session, meeting: Meeting, task_name: str, status: str) -> s
     except Exception as exc:  # 브로커 장애
         meeting.status = STATUS_FAILED
         meeting.error = f"큐 등록 실패: {exc}"
+        if restore_edited:
+            row = session.scalar(select(Summary).where(Summary.meeting_id == meeting.id))
+            if row is not None:
+                row.edited = True
+                log.warning(
+                    "큐 등록 실패 — 사람 수정 보호(edited)를 되돌린다 meeting_id=%s",
+                    meeting.id,
+                )
         session.commit()
         log.exception("send_task 실패 task=%s meeting_id=%s", task_name, meeting.id)
         raise HTTPException(
@@ -1008,9 +1033,11 @@ def resummarize_meeting(
             ),
         )
 
-    _clear_edit_guard(session, meeting, force)
+    cleared = _clear_edit_guard(session, meeting, force)
     # `TRANSCRIBED` 로 되돌린다 — 전사가 끝난 지점이 D11 의 재시도 분기점이다.
-    task_id = _queue(session, meeting, RESUMMARIZE_TASK, STATUS_TRANSCRIBED)
+    task_id = _queue(
+        session, meeting, RESUMMARIZE_TASK, STATUS_TRANSCRIBED, restore_edited=cleared
+    )
     log.info(
         "요약만 재시도 meeting_id=%s chars=%d task_id=%s force=%s",
         meeting.id,
@@ -1051,8 +1078,10 @@ def reprocess_meeting(
             status_code=409, detail="원본 오디오 파일이 서버에 없습니다."
         )
 
-    _clear_edit_guard(session, meeting, force)
-    task_id = _queue(session, meeting, PROCESS_MEETING_TASK, STATUS_QUEUED)
+    cleared = _clear_edit_guard(session, meeting, force)
+    task_id = _queue(
+        session, meeting, PROCESS_MEETING_TASK, STATUS_QUEUED, restore_edited=cleared
+    )
     log.info("전체 재처리 meeting_id=%s task_id=%s force=%s", meeting.id, task_id, force)
     return MeetingCreated(meeting_id=meeting.id, task_id=task_id)
 
@@ -1115,7 +1144,17 @@ def get_meeting_audio(
     headers = {
         # 이 헤더가 없으면 브라우저가 탐색을 아예 시도하지 않는다.
         "Accept-Ranges": "bytes",
-        "Cache-Control": "no-store",
+        # **오디오만 캐시를 허용한다** (8단계 이월 — 7단계 spec).
+        #   `no-store` 는 브라우저의 미디어 캐시까지 무력화해 **탐색할 때마다 파일을
+        #   다시 받게** 만든다. 120분 원본에서는 시크 한 번이 수십 MB 재전송이다.
+        #   원본은 업로드 후 절대 바뀌지 않으므로(`audio_key` 가 불변, 내용 갱신 없음)
+        #   재검증 없이 캐시해도 낡은 것을 보여줄 위험이 없다. 지워진 뒤에 캐시가
+        #   남아 재생되는 것이 유일한 부작용인데, 사내망 자기 브라우저 안이고 방금
+        #   전까지 스스로 듣던 파일이다.
+        #   `private` 로 공유 캐시(프록시)에는 남기지 않는다 — Caddy 뒤라 실질적으로
+        #   우리 Caddy 하나지만, 오디오는 회의 내용 그 자체이므로 명시한다.
+        #   JSON 응답은 그대로 캐시하지 않는다(`lib/api.js` 가 `cache: 'no-store'`).
+        "Cache-Control": f"private, max-age={_AUDIO_CACHE_SEC}",
         "Content-Disposition": f'inline; filename="{os.path.basename(path.name)}"',
     }
 

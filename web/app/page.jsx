@@ -46,10 +46,13 @@ function badgeKind(status) {
 // 전사는 최장 80분이고, 그 사이 화면이 살아 있음을 보여 주는 것이 진행률의 목적이다(PRD D10).
 // TRANSCRIBED·SUMMARIZING 도 포함한다: TRANSCRIBED 는 종단 상태가 아니라 요약으로 넘어가는
 // 통과 지점이고(PRD 6.2), 요약 중 막대가 사라지면 사용자에게는 처리가 멈춘 것처럼 보인다.
+// **DIARIZING 은 뺀다** (8단계 · PRD 6.3 표: "산출 불가 → 예상 소요시간만 표시").
+// 전사에서 넘어온 100% 막대를 그대로 두면 "다 됐는데 안 끝났다"로 읽히고, 0% 로
+// 되돌리면 진행이 후퇴한 것처럼 보인다. 그 구간에는 상태 배지(`화자 분리 중`)와
+// ETA(`약 N분 남음`)만 남긴다.
 const PROGRESS_BAR_STATUSES = [
   'NORMALIZING',
   'TRANSCRIBING',
-  'DIARIZING',
   'TRANSCRIBED',
   'SUMMARIZING',
 ];
@@ -543,12 +546,18 @@ export default function Home() {
           </p>
         ) : (
           <>
+            {/* 종료 버튼을 **업로드 중이라고 잠그지 않는다** (8단계 이월 — 7단계 spec).
+                녹음 중에 `uploading` 이 켜지는 경로는 **복구 배너의 업로드** 하나뿐이다
+                (파일 업로드 폼은 `busy` 로 이미 막혀 있다). 7단계가 복구 버튼의 잠금을
+                풀면서 생긴 새 조합인데, 그 대가로 **녹음을 끝낼 수 없는 상태**가 생겼다 —
+                남의 업로드 때문에 내 회의를 못 끝내는 것은 어떤 진행률 표시 혼동보다
+                나쁘다. 자동 종료 경로에는 애초에 이 잠금이 없어 비대칭이기도 했다. */}
             <div className="rec-row">
               {recording ? (
                 <button
                   type="button"
                   className="btn-rec is-on"
-                  disabled={rec.state === REC_STOPPING || uploading}
+                  disabled={rec.state === REC_STOPPING}
                   onClick={stopAndUpload}
                 >
                   {rec.state === REC_STOPPING ? '마무리 중…' : '■ 종료하고 업로드'}

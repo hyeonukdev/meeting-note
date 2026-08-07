@@ -14,9 +14,11 @@ MVP 는 Alembic 없이 `create_all` 로 스키마를 만든다(PRD 11장 마지�
 
 from __future__ import annotations
 
+import os
 import re
 import unicodedata
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 from sqlalchemy import (
     BigInteger,
@@ -280,6 +282,24 @@ def is_audio_expired(
     return audio_expires_at <= now
 
 
+def audio_file_path(audio_key: str | None, audio_dir: str | Path) -> Path | None:
+    """`audio_key` → 실제 파일 경로. 키가 없으면 None. (8단계 이월 — 7단계 spec)
+
+    **`os.path.basename` 을 반드시 거친다.** `audio_key` 는 서버가 만든 값이고
+    (`00000061.webm`) 확장자도 `_EXT_RE` 로 걸러지므로 지금은 도달할 수 없는 경로다.
+    그럼에도 헬퍼로 묶은 이유는 **비대칭이 위험하기 때문**이다: 라우터의 `_audio_path`
+    에는 basename 가드가 있는데 **실제로 파일을 지우는 `cleanup.expire_audio` 에는
+    없었다.** "모르면 지우지 않는다"를 표방하는 모듈에서 읽는 쪽만 방어하는 것은
+    다음에 손대는 사람을 오해시킨다. 한 함수로 모으면 어긋날 자리가 사라진다.
+
+    api 도 worker 도 이 함수를 쓴다. `audio_days_left` 와 같은 이유로 자리는 `app/` 이다
+    (api 이미지는 `worker/` 를 담지 않는다).
+    """
+    if not audio_key:
+        return None
+    return Path(audio_dir) / os.path.basename(audio_key)
+
+
 def audio_available(audio_key: str | None, audio_deleted_at: datetime | None) -> bool:
     """DB 만 보고 판단하는 오디오 존재 여부 (목록 배지용).
 
@@ -326,9 +346,10 @@ class Meeting(Base):
     stt_model: Mapped[str | None] = mapped_column(Text)  # 3단계
     llm_model: Mapped[str | None] = mapped_column(Text)  # 4단계
     proc_sec: Mapped[int | None] = mapped_column(Integer)  # 9단계 ETA 계수 학습용 실측
-    diarization_backend: Mapped[str | None] = mapped_column(
-        Text
-    )  # 8·10단계: speechbrain|pyannote|none
+    # 8단계: `speechbrain`(적용) | `none`(DIARIZATION=none 으로 끔) | `failed`(시도했으나
+    # 실패 — 라벨 없이 통과). **`none` 과 `failed` 를 합치지 않는다** — 합치면 화면이
+    # 실패한 회의를 "화자분리를 하지 않음"으로 단정한다(worker/diarize.py 참조).
+    diarization_backend: Mapped[str | None] = mapped_column(Text)
 
     error: Mapped[str | None] = mapped_column(Text)
 

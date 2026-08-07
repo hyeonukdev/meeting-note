@@ -278,7 +278,7 @@ meetings(
   reviewed BOOL DEFAULT FALSE,
   task_id TEXT, stt_model TEXT, llm_model TEXT,
   proc_sec INT,                            -- ETA 계수 학습용 실측 처리시간
-  diarization_backend TEXT,                -- speechbrain|pyannote|none
+  diarization_backend TEXT,                -- 설정: speechbrain|pyannote|none / 결과 전용: failed (8단계)
   error TEXT, created_at TIMESTAMPTZ, updated_at TIMESTAMPTZ
 )
 

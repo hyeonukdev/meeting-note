@@ -77,6 +77,13 @@ COMPUTE_TYPE = os.environ.get("COMPUTE_TYPE", "int8")
 CPU_THREADS = _int("CPU_THREADS", 8)
 BEAM_SIZE = _int("BEAM_SIZE", 5)
 DIARIZATION = os.environ.get("DIARIZATION", "speechbrain")
+# ECAPA 가중치를 푸는 자리. compose 의 `model-cache:/root/.cache/torch` 볼륨 아래라
+# 컨테이너를 다시 만들어도 재다운로드가 없다. speechbrain 은 기본값이 **작업
+# 디렉터리(`/srv/pretrained_models`)** 라 그대로 두면 컨테이너 수명마다 90MB 를 다시
+# 받는다. `.env` 표면을 늘리지 않으려고 compose 에는 노출하지 않는다(기본값이 정답).
+SPEECHBRAIN_CACHE_DIR = os.environ.get(
+    "SPEECHBRAIN_CACHE_DIR", "/root/.cache/torch/speechbrain-ecapa"
+)
 # HF_TOKEN 은 8·10단계(pyannote 승격)에서만 쓰인다. 전사 모델
 # `Systran/faster-whisper-large-v3` 는 게이트가 없어 토큰이 아예 필요 없다(PRD 2장 #5).
 # 그런데 huggingface_hub 는 값이 있으면 무조건 Authorization 헤더에 실으므로, 쓰이지도

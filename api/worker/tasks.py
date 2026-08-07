@@ -1,15 +1,21 @@
 """Celery 엔트리포인트 — `celery -A worker.tasks worker -B` 가 이 모듈을 찾는다.
 
-3·4단계가 담당하는 상태 전이 (PRD 6.2):
+상태 전이 (PRD 6.2) — 8단계에서 `DIARIZING` 이 붙어 완성되었다:
 
-    QUEUED → NORMALIZING → TRANSCRIBING n% → TRANSCRIBED → SUMMARIZING k/m → DONE
+    QUEUED → NORMALIZING → TRANSCRIBING n% → DIARIZING → TRANSCRIBED
+             → SUMMARIZING k/m → DONE
                   ↘ FAILED (error 기록, 이전 단계 산출물 보존)
 
-**DIARIZING(8단계)만 아직 없다.** `TRANSCRIBED` 는 종단 상태가 아니라 **PRD D11 의 재시도
-분기점**이다 — 전사(45~80분)와 요약(3~5분)의 비용 차가 20배 이상이라 한 트랜잭션으로
-묶는 것은 설계 결함이다. 그래서 전사가 끝나는 즉시 커밋하고(`TRANSCRIBED`), 요약이
-실패해도 전사는 살아 있게 한다. 그 분기점을 쓰는 것이 7단계의 `resummarize` 태스크다
-(이 파일 맨 아래 — PRD 14장이 배정한 자리).
+`TRANSCRIBED` 는 종단 상태가 아니라 **PRD D11 의 재시도 분기점**이다 — 전사(45~80분)와
+요약(3~5분)의 비용 차가 20배 이상이라 한 트랜잭션으로 묶는 것은 설계 결함이다. 그래서
+전사가 끝나는 즉시 커밋하고, 요약이 실패해도 전사는 살아 있게 한다. 그 분기점을 쓰는
+것이 7단계의 `resummarize` 태스크다(이 파일 맨 아래 — PRD 14장이 배정한 자리).
+
+**전사 커밋은 화자분리보다 먼저 한다.** 상태만 `DIARIZING` 으로 두고 세그먼트·전문을
+먼저 커밋하므로, 화자분리 도중 워커가 죽어도 45~80분짜리 전사는 남는다(좌초 레코드는
+`cleanup.reclaim_stranded` 가 8시간 뒤 FAILED 로 회수하고, 사용자는 "요약만 재시도"로
+3~5분에 끝낼 수 있다). 화면에 보이는 순서는 PRD 6.2 그대로 `TRANSCRIBING → DIARIZING
+→ TRANSCRIBED` 다.
 
 **자동 재시도를 하지 않는다** (PRD D11). celery `retry` 를 쓰지 않고 실패 이유를
 `error` 에 남긴다. 같은 오디오는 같은 이유로 다시 실패하며 CPU/GPU 만 태운다. 재시도는
@@ -32,6 +38,7 @@ from app.celery_app import PROCESS_MEETING_TASK, RESUMMARIZE_TASK, celery_app
 from app.config import AUDIO_DIR, LLM_MODEL, WHISPER_MODEL
 from app.db import SessionLocal, init_db
 from app.models import (
+    STATUS_DIARIZING,
     STATUS_DONE,
     STATUS_FAILED,
     STATUS_NORMALIZING,
@@ -45,6 +52,14 @@ from app.models import (
     auto_title,
 )
 from worker.audio import AudioError, check_duration_limit, normalized_wav, probe_duration_sec
+from worker.diarize import (
+    BACKEND_FAILED,
+    BACKEND_NONE,
+    apply_speaker_labels,
+    diarize,
+    estimate_eta_sec,
+    resolve_backend,
+)
 
 # beat 태스크 등록 (PRD 5.2). celery 는 `-A worker.tasks` 로 이 모듈만 import 하므로,
 # 여기서 끌어오지 않으면 `worker.cleanup.daily_cleanup` 이 워커에 등록되지 않고
@@ -71,9 +86,11 @@ log = logging.getLogger(__name__)
 # celery CLI 가 인식하는 이름으로 노출한다.
 app = celery_app
 
-# ETA = 남은 오디오 길이 × 계수 (PRD 6.3). **초기 상수**로 시작한다.
-# 실측 계수 학습은 9단계다(이 태스크가 남기는 proc_sec 을 그때 누적한다 — 여기서는
-# 값만 기록하고 학습 로직을 만들지 않는다). 화자분리 계수 0.25 는 8단계에 붙는다.
+# ETA = 남은 오디오 길이 × 계수 (PRD 6.3). **상수만 쓴다.**
+# 실측 누적 학습은 9단계였고 2026-08-07 사용자 결정으로 잘라냈다(Phase 2). `proc_sec`
+# 은 계속 기록하지만 그것을 되먹이는 코드는 만들지 않는다.
+# 화자분리 계수(0.25)는 `worker/diarize.py::DIARIZE_ETA_FACTOR` 에 있다 — 그 값을 쓰는
+# 곳이 그 모듈이고, 두 계수를 한 파일에 모으면 어느 쪽이 어디에 쓰이는지 흐려진다.
 TRANSCRIBE_ETA_FACTOR = 1.0
 
 # 이미 전사까지 끝난 레코드에 태스크가 다시 도착했을 때 전사를 건너뛸 상태.
@@ -82,7 +99,12 @@ TRANSCRIBE_ETA_FACTOR = 1.0
 # 요약은 이어서 수행한다** — 요약 도중 크래시했을 때 `TRANSCRIBED`/`SUMMARIZING` 에
 # 영구히 머무르면 사용자는 진행 막대만 보게 된다. 요약은 3~5분이라 중복 비용이 작다.
 # 재처리(7단계)는 상태를 되돌린 뒤 큐잉하므로 이 가드에 걸리지 않는다.
-_TRANSCRIBE_DONE_STATUSES = (STATUS_TRANSCRIBED, STATUS_SUMMARIZING)
+#
+# `DIARIZING` 도 포함한다(8단계). 그 상태에서 전사본은 이미 커밋되어 있으므로 다시
+# 배달된 메시지가 전사를 되풀이할 이유가 없다. 대가는 **화자 라벨이 없는 채로 요약까지
+# 진행된다**는 것인데, 라벨은 보조 정보이고(PRD 17장) 요약 프롬프트에 들어가지도
+# 않으므로 45~80분 CPU 를 다시 태우는 쪽이 훨씬 나쁘다.
+_TRANSCRIBE_DONE_STATUSES = (STATUS_DIARIZING, STATUS_TRANSCRIBED, STATUS_SUMMARIZING)
 
 # error 컬럼에 남길 메시지 상한. 트레이스백 전체가 UI 로 흘러나가지 않게 자른다.
 _ERROR_MAX_CHARS = 1000
@@ -138,24 +160,95 @@ def _fail(session, meeting_id: int, message: str) -> None:
         session.rollback()
 
 
-def _store_transcript(session, meeting: Meeting, result: TranscriptResult, proc_sec: int) -> None:
-    """전사 결과를 즉시 커밋하고 TRANSCRIBED 로 전이한다 (PRD D11).
+def _store_transcript(
+    session,
+    meeting: Meeting,
+    result: TranscriptResult,
+    proc_sec: int,
+    *,
+    status: str = STATUS_TRANSCRIBED,
+    eta_sec: int | None = None,
+) -> None:
+    """전사 결과를 즉시 커밋한다 (PRD D11).
 
     `transcripts` 는 회의 1건당 1행(UNIQUE)이므로 재처리 시 새 행을 만들지 않고 덮는다.
+
+    Args:
+        status: 보통 `TRANSCRIBED`. 화자분리를 할 회의는 `DIARIZING` 으로 커밋한다 —
+            **전사 산출물을 화자분리보다 먼저 남기기 위해서**다(모듈 최상단 주석).
+        eta_sec: `DIARIZING` 은 진행률을 낼 수 없어 예상 소요시간만 보여 준다(PRD 6.3).
     """
     row = session.scalar(select(Transcript).where(Transcript.meeting_id == meeting.id))
     if row is None:
         row = Transcript(meeting_id=meeting.id)
         session.add(row)
     row.full_text = result.full_text
-    row.segments = result.segments  # [{start, end, text}] — speaker 는 8단계
+    # [{start, end, text}] — `speaker` 는 화자분리가 끝난 뒤 `_diarize_meeting` 이 덧붙인다.
+    row.segments = result.segments
 
-    meeting.status = STATUS_TRANSCRIBED
+    meeting.status = status
     meeting.progress_pct = 100
-    meeting.eta_sec = None  # 전사 기준 남은 시간 없음. 요약 ETA 는 아래 요약 루프가 채운다
-    meeting.proc_sec = proc_sec  # 9단계 ETA 계수 학습이 쓸 실측값 (누적은 9단계)
+    meeting.eta_sec = eta_sec
+    meeting.proc_sec = proc_sec  # 오디오길이:처리시간 실측 기록 (학습은 Phase 2)
     meeting.error = None
     session.commit()
+
+
+def _diarize_meeting(session, meeting: Meeting, wav, segments: list[dict]) -> str:
+    """DIARIZING — 세그먼트에 `화자 N` 을 붙인다 (PRD 6.2·D8 · 8단계).
+
+    **실패해도 예외를 내보내지 않는다** (PRD 6.2 "실패 시 경고만 남기고 통과").
+    `diarize()` 자체가 예외를 삼키지만, DB 갱신에서 터질 수도 있으므로 여기서 한 겹 더
+    막는다 — 화자 라벨 하나 때문에 방금 커밋한 전사와 이어질 요약을 잃지 않는다.
+
+    🛑 **`full_text` 를 건드리지 않는다.** 요약(`worker/summarize.py`)이 읽는 것은
+       `full_text` 뿐이므로, 라벨을 `segments[].speaker` 에만 넣는 한 화자 정보는
+       요약 프롬프트에 도달할 수 없다(PRD D8·17장 — 부정확한 라벨이 만드는
+       "A가 결정했다"류 사실 오류가 잘못된 회의록보다 나쁘다).
+
+    Returns:
+        실제로 적용된 백엔드. `meetings.diarization_backend` 에 그대로 들어간다.
+        `speechbrain`(라벨 붙임) | `failed`(시도했으나 실패 — 라벨 없이 통과).
+        **`none` 은 여기서 나오지 않는다** — 이 함수는 화자분리를 켠 회의에서만 불리고,
+        끈 회의는 호출자가 `none` 을 직접 기록한다. 실패를 `none` 으로 적으면 화면이
+        "화자분리를 하지 않음"으로 단정한다(`worker/diarize.py` BACKEND_FAILED 주석).
+    """
+    try:
+        result = diarize(wav, segments)
+
+        if result.applied:
+            row = session.scalar(
+                select(Transcript).where(Transcript.meeting_id == meeting.id)
+            )
+            if row is not None:
+                # 새 리스트를 대입한다 — 제자리 수정은 JSONB 변경 감지가 놓친다.
+                row.segments = apply_speaker_labels(row.segments or segments, result.labels)
+
+        meeting.diarization_backend = result.backend
+        session.commit()
+
+        if result.warning:
+            log.warning("DIARIZING 경고 meeting_id=%s — %s", meeting.id, result.warning)
+        log.info(
+            "DIARIZING 종료 meeting_id=%s backend=%s 화자=%d명 라벨=%s %.1f초",
+            meeting.id,
+            result.backend,
+            result.speakers,
+            "적용" if result.applied else "없음",
+            result.elapsed_sec,
+        )
+        return result.backend
+    except Exception:
+        log.exception(
+            "화자분리 단계에서 예외 — 경고만 남기고 통과한다 meeting_id=%s", meeting.id
+        )
+        session.rollback()
+        try:
+            meeting.diarization_backend = BACKEND_FAILED
+            session.commit()
+        except Exception:
+            session.rollback()
+        return BACKEND_FAILED
 
 
 def _summarize_meeting(
@@ -572,7 +665,14 @@ def process_meeting(self, meeting_id: int) -> dict:
         # None 이라 3·4단계와 같은 동작이다.
         initial_prompt = build_initial_prompt(master)
 
+        # 화자분리를 할지 먼저 정한다 — 그래야 전사 커밋 시점의 상태를 고를 수 있다.
+        # `DIARIZATION=none` 이면 `DIARIZING` 을 아예 지나가지 않는다(PRD 15장 완료기준 5).
+        diar_backend, diar_warning = resolve_backend()
+        if diar_warning:
+            log.warning("meeting_id=%s %s", meeting.id, diar_warning)
+
         # wav 중간파일은 이 with 블록을 벗어나는 순간 삭제된다 — 예외 경로 포함 (PRD D9).
+        # **화자분리도 이 안에서 한다.** 밖으로 나오면 wav 가 이미 지워져 있다.
         with normalized_wav(src) as wav:
             meeting.status = STATUS_TRANSCRIBING
             meeting.progress_pct = 0
@@ -592,19 +692,51 @@ def process_meeting(self, meeting_id: int) -> dict:
                 initial_prompt=initial_prompt,
             )
 
-        # ── TRANSCRIBED (전사 결과 즉시 커밋 — D11 의 재시도 분기점) ─────────
-        transcribe_sec = int(time.monotonic() - task_started)
-        _store_transcript(session, meeting, result, transcribe_sec)
+            # ── 전사 결과 즉시 커밋 (D11 의 재시도 분기점) ───────────────────
+            # 화자분리를 할 회의는 `DIARIZING` 으로 커밋한다 — 라벨을 붙이기 **전에**
+            # 전사본을 남겨야 화자분리 도중 죽어도 45~80분이 사라지지 않는다.
+            transcribe_sec = int(time.monotonic() - task_started)
+            diarizing = diar_backend != BACKEND_NONE
+            _store_transcript(
+                session,
+                meeting,
+                result,
+                transcribe_sec,
+                status=STATUS_DIARIZING if diarizing else STATUS_TRANSCRIBED,
+                # DIARIZING 은 진행률을 낼 수 없다 → 예상 소요시간만 (PRD 6.3, 계수 0.25).
+                eta_sec=estimate_eta_sec(duration) if diarizing else None,
+            )
+            log.info(
+                "전사 커밋 meeting_id=%s segments=%d chars=%d duration=%.1f초 proc=%d초 "
+                "RTF=%.2f → %s",
+                meeting.id,
+                len(result.segments),
+                len(result.full_text),
+                duration,
+                transcribe_sec,
+                (result.elapsed_sec / duration) if duration > 0 else 0.0,
+                STATUS_DIARIZING if diarizing else STATUS_TRANSCRIBED,
+            )
 
+            # ── DIARIZING (실패해도 통과 — PRD 6.2) ──────────────────────────
+            if diarizing:
+                _diarize_meeting(session, meeting, wav, result.segments)
+            else:
+                # **`none` 이 나오는 유일한 자리다** — 설정으로 껐다는 뜻이고, 실패는
+                # `_diarize_meeting` 이 `failed` 로 적는다. 두 경우를 같은 값으로
+                # 기록하면 화면이 실패를 "하지 않음"으로 단정한다.
+                meeting.diarization_backend = BACKEND_NONE
+                session.commit()
+
+        # ── TRANSCRIBED ──────────────────────────────────────────────────────
+        if meeting.status != STATUS_TRANSCRIBED:
+            meeting.status = STATUS_TRANSCRIBED
+            meeting.eta_sec = None  # 요약 ETA 는 아래 요약 루프가 채운다
+            session.commit()
         log.info(
-            "TRANSCRIBED meeting_id=%s segments=%d chars=%d duration=%.1f초 proc=%d초 "
-            "RTF=%.2f (이어서 SUMMARIZING)",
+            "TRANSCRIBED meeting_id=%s diarization=%s (이어서 SUMMARIZING)",
             meeting.id,
-            len(result.segments),
-            len(result.full_text),
-            duration,
-            transcribe_sec,
-            (result.elapsed_sec / duration) if duration > 0 else 0.0,
+            meeting.diarization_backend,
         )
 
         # ── SUMMARIZING k/m → DONE ───────────────────────────────────────────

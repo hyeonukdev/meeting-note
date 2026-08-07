@@ -109,6 +109,34 @@ docker compose exec worker python -m pytest /srv/tests -q
 
 자세한 사정은 `api/tests/conftest.py` 첫머리에 있다.
 
+`app/routers/` 를 직접 부르는 테스트 1개는 fastapi 가 필요해 api 컨테이너에서 돈다
+(worker 에서는 자동으로 skip 된다).
+
+```bash
+docker compose exec api pip install pytest
+docker cp api/tests meetingnote-api-1:/srv/tests
+docker compose exec api python -m pytest /srv/tests/test_edit_guard_restore.py -q
+```
+
+### 프런트엔드 회귀 (jsdom · 브라우저 불필요)
+
+`web/app/*.jsx` 와 `web/lib/*.js` 를 **실물 그대로** jsdom 에 마운트해 검증한다.
+playwright/chromium 은 쓰지 않는다. 마지막에 **부정 대조군**(고친 것을 되돌린 사본)을
+돌려 테스트가 위양성이 아님을 매번 재확인한다.
+
+```bash
+./web/tests/run.sh            # node:20-alpine 컨테이너 — 호스트 node 가 낡아도 된다
+```
+
+`web/node_modules` 와 `web/tests/build/` 는 커밋하지 않는다(`.gitignore`).
+
+### 화자분리 끄기
+
+`.env` 의 `DIARIZATION=none` → `docker compose up -d worker`. 상태가 `DIARIZING` 을
+지나지 않고 전사본에 화자 라벨이 붙지 않는다. 60분 회의 기준 15~21분을 아낀다.
+`pyannote` 는 아직 구현되지 않았다(Phase 2) — 그 값을 넣으면 경고 후 speechbrain 으로
+진행한다.
+
 이 프로젝트의 compose 명령은 **반드시 이 디렉터리에서** 실행한다. 같은 호스트에서 사내 RAG
 스택(`rag-api`, `rag-ingest`, `docs-admin`, `mcp-rag-bridge`, `open-webui`, `rag-postgres`)이
 운영 중이므로 `docker system prune`·`docker volume prune` 같은 전역 정리 명령은 쓰지 않는다.

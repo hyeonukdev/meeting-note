@@ -44,7 +44,12 @@ export function audioBadge(m) {
   if (!m.audio_available) return null;
   const left = m.audio_days_left;
   if (left == null) return { text: '오디오 있음', tone: 'ok' };
-  if (left <= 0) return { text: '오디오 오늘 삭제', tone: 'soon' };
+  // **`D-0` 에 "오늘 삭제"라고 쓰지 않는다** (8단계 이월 — 7단계 spec).
+  //   만료 시각이 지나도 실제 삭제는 **다음 04:10 정리 beat** 이다. 07-14 05:00 에
+  //   만료되는 오디오는 07-15 04:10 에 지워지므로 배지가 하루 앞서 말한다. 안전한
+  //   방향의 오차이지만(있는데 없다고 하는 쪽) 문구가 사실보다 앞서면 사용자는
+  //   재처리를 서두르거나, 다음 날 남아 있는 것을 보고 배지를 믿지 않게 된다.
+  if (left <= 0) return { text: '오디오 삭제 예정', tone: 'soon' };
   return { text: `오디오 D-${left}`, tone: left <= 2 ? 'soon' : 'ok' };
 }
 

@@ -193,6 +193,12 @@ class MeetingDetail(AudioLifecycle):
     reviewed: bool = False
     stt_model: str | None = None
     llm_model: str | None = None
+    # 실제로 적용된 화자분리 백엔드 (PRD 11장 `meetings.diarization_backend`).
+    # `speechbrain` | `none`(설정으로 끔) | `failed`(시도했으나 실패). 화면이
+    # "화자분리를 했는가"를 사용자에게 말할 수 있는 유일한 근거다 — 실패는 PRD 6.2 에
+    # 따라 `error` 를 남기지 않고 통과하므로, **이 필드가 갈라지지 않으면 실패의 흔적이
+    # 어디에도 남지 않는다.**
+    diarization_backend: str | None = None
     proc_sec: int | None = None
     created_at: datetime
     updated_at: datetime | None = None

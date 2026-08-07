@@ -47,6 +47,9 @@ function progressText(live) {
   if (live.status === 'SUMMARIZING' && live.chunk_total) {
     return `청크 ${live.chunk_done ?? 0}/${live.chunk_total}`;
   }
+  // 화자분리는 **진행률을 산출할 수 없다** (PRD 6.3 표) — 예상 소요시간만 보여 준다.
+  // 전사에서 온 100% 를 그대로 두면 "끝났는데 안 끝났다"로 읽힌다.
+  if (live.status === 'DIARIZING') return '';
   if (live.status === 'DONE' || live.status === 'FAILED') return '';
   return `${live.progress_pct ?? 0}%`;
 }
@@ -753,7 +756,9 @@ export default function MeetingDetail() {
           ) : null}
         </div>
 
-        {running ? (
+        {/* 화자분리 구간에는 막대를 그리지 않는다 — 채울 근거가 없다(PRD 6.3).
+            대신 위 줄의 `약 N분 남음`(ETA 계수 0.25)이 유일한 안내가 된다. */}
+        {running && status !== 'DIARIZING' ? (
           <div
             className="progress"
             role="progressbar"
@@ -794,6 +799,24 @@ export default function MeetingDetail() {
             <>
               <dt>요약 모델</dt>
               <dd>{detail.llm_model}</dd>
+            </>
+          ) : null}
+          {/* 화자분리 (8단계). 라벨이 없을 때 그것이 **실패인지 설정인지** 알려 주는
+              유일한 자리다. 실패는 PRD 6.2 에 따라 `error` 없이 통과하므로 여기서
+              말하지 않으면 사용자는 기능이 꺼져 있다고 믿는다.
+              `none`/`failed` 둘 다 전사본에 화자 칸이 아예 없다 — 화면상 구별되는 것은
+              이 한 줄뿐이다. 라벨은 "여부"를 묻는 작업명이라 백엔드 식별자를 그대로
+              쓰지 않는다(`전사 모델: large-v3` 와 달리 범주가 어긋난다). */}
+          {detail.diarization_backend ? (
+            <>
+              <dt>화자분리</dt>
+              <dd>
+                {detail.diarization_backend === 'none'
+                  ? '설정으로 끔'
+                  : detail.diarization_backend === 'failed'
+                    ? '실패 (라벨 없이 진행)'
+                    : `적용함 (${detail.diarization_backend})`}
+              </dd>
             </>
           ) : null}
         </dl>
@@ -919,12 +942,25 @@ export default function MeetingDetail() {
           전사본
         </h2>
         {segments.length ? (
-          // 화자 라벨은 8단계 화자분리가 붙은 뒤에 이 자리에 들어간다(PRD 11장의
-          // segments.speaker). 지금은 null 이므로 시각만 표시한다.
+          // 화자 라벨 (8단계 · PRD 11장 `segments.speaker`). **없을 수 있다** —
+          // `DIARIZATION=none` 이거나 화자분리가 실패했으면 이 칸이 비고 시각만 남는다.
+          // 라벨이 앞 줄과 같으면 다시 쓰지 않는다: 한 사람이 이어 말하는 구간에서
+          // 같은 이름이 열 줄씩 반복되면 오히려 읽기 어렵다.
           <ol className="transcript">
             {segments.map((seg, i) => (
               <li key={i}>
                 <span className="seg-time">{timestamp(seg.start)}</span>
+                {seg.speaker ? (
+                  <span
+                    className={
+                      i > 0 && segments[i - 1].speaker === seg.speaker
+                        ? 'seg-speaker is-same'
+                        : 'seg-speaker'
+                    }
+                  >
+                    {seg.speaker}
+                  </span>
+                ) : null}
                 <span className="seg-text">{seg.text}</span>
               </li>
             ))}
