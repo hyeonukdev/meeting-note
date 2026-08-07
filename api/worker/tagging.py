@@ -425,6 +425,7 @@ def classify(
     tags_new: list[dict] | None,
     master: TagMaster,
     transcript: str | None = None,
+    dropped_out: list[str] | None = None,
 ) -> list[TagAssignment]:
     """LLM 이 낸 태그 후보를 마스터와 대조해 `confirmed`/`suggested` 로 가른다.
 
@@ -445,6 +446,13 @@ def classify(
         transcript: 전사본. 주면 **모든 카테고리**에 최소 근거 규칙을 적용한다
             (`DROP_IF_UNGROUNDED` 는 폐기, 그 외는 `grounded=False` 로 강등).
             주지 않으면 확인하지 않는다.
+        dropped_out: 주면 **폐기한 값의 원문을 여기에 담는다**(7단계 이월).
+            `DROP_IF_UNGROUNDED`(참석자) 폐기는 지금까지 로그 한 줄만 남겼다. 제품·
+            프로젝트는 `suggested` 로 사람 눈에 남는데 참석자만 흔적 없이 사라지고,
+            **ASR 이 이름을 깨뜨리는 것이 관측된 환경**(`한글과컴퓨터` → `h5`)에서는
+            실제 참석자가 조용히 유실될 수 있다. 반환 타입을 바꾸지 않고 out 파라미터를
+            쓰는 이유는 이 함수의 호출부가 여럿이고(회귀 테스트 포함) 전부 목록을
+            기대하기 때문이다 — 새 경로를 만들지 않는다는 이월 지시와도 맞는다.
     """
     out: list[TagAssignment] = []
     seen: set[tuple[str, str]] = set()
@@ -509,6 +517,9 @@ def classify(
                         category.name,
                         value,
                     )
+                    # 폐기했다는 사실만은 남긴다 — 호출자가 상세 화면 배너로 노출한다.
+                    if dropped_out is not None and value not in dropped_out:
+                        dropped_out.append(value)
                     continue
                 log.info(
                     "근거 없는 %s 태그라 제안으로 내린다: %r (녹취록에 등장하지 않음)",

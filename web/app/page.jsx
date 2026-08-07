@@ -12,6 +12,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   LIST_POLL_MS,
   STATUS_LABEL,
+  audioBadge,
   isActive,
   listMeetings,
   listTagCategories,
@@ -493,11 +494,18 @@ export default function Home() {
                   {formatBytes(session.bytes)}
                   {session.draft?.title ? ` · ${session.draft.title}` : ''}
                 </span>
+                {/* **녹음 중에도 잠그지 않는다** (7단계 이월 · 6단계 spec 지적).
+                    예전에는 `busy`(= uploading || recording || starting)로 막아
+                    녹음 중 최대 120분간 복구 조작이 불가능했다. 파일 업로드를 막는
+                    것은 타당하지만(아래 폼과 draft 를 공유하는 배타적 활동), 복구는
+                    이미 저장된 다른 세션을 올리는 **녹음과 무관한 조작**이다.
+                    업로드 중(`uploading`)만 막는다 — 동시 업로드는 진행률 표시가
+                    하나뿐이라 어느 것의 진행인지 알 수 없게 된다. */}
                 <span className="tag-option-actions">
                   <button
                     type="button"
                     className="btn-mini"
-                    disabled={busy || recoverBusy === session.id}
+                    disabled={uploading || recoverBusy === session.id}
                     onClick={() => uploadRecovered(session)}
                   >
                     {recoverBusy === session.id ? '올리는 중…' : '업로드'}
@@ -505,7 +513,7 @@ export default function Home() {
                   <button
                     type="button"
                     className="btn-mini btn-danger"
-                    disabled={busy || recoverBusy === session.id}
+                    disabled={uploading || recoverBusy === session.id}
                     onClick={() => dropRecovered(session)}
                   >
                     삭제
@@ -738,6 +746,21 @@ export default function Home() {
                 <span className={`badge badge-${badgeKind(m.status)}`}>
                   {STATUS_LABEL[m.status] || m.status}
                 </span>
+                {/* 전사가 비어 정상 종료한 회의 (7단계 이월).
+                    `DONE` 인데 청크가 0개라는 것은 요약할 발화가 없었다는 뜻이다
+                    (worker/tasks.py `EMPTY_TRANSCRIPT_SUMMARY`). 배지가 없으면
+                    목록에서 정상 요약과 구별되지 않아, 사용자는 마이크가 꺼져 있던
+                    회의를 회의록이 있는 회의로 착각한다. */}
+                {m.status === 'DONE' && m.chunk_total === 0 ? (
+                  <span className="badge badge-empty" title="녹음에 말소리가 없어 요약할 내용이 없습니다">
+                    전사 없음
+                  </span>
+                ) : null}
+                {m.reviewed ? <span className="badge badge-reviewed">확인</span> : null}
+                {/* 오디오 잔여일 (PRD 16장 "목록·상세에 오디오 잔여일 배지"). */}
+                {audioBadge(m) ? (
+                  <span className={`badge badge-audio-${audioBadge(m).tone}`}>{audioBadge(m).text}</span>
+                ) : null}
                 {progressText(m) ? <span className="meeting-progress">{progressText(m)}</span> : null}
                 {etaText(m.eta_sec) ? <span className="meeting-meta">{etaText(m.eta_sec)}</span> : null}
               </div>

@@ -223,6 +223,73 @@ def is_audio_upload(content_type, filename=None) -> bool:
     return ext.strip().lower() in AUDIO_UPLOAD_EXTENSIONS
 
 
+# ── 오디오 수명주기 (PRD D9 · 7단계) ─────────────────────────────────────────
+#
+#   **판정을 순수 함수로 떼어 둔다.** 7단계에서 처음으로 데이터를 지우는 코드가
+#   들어오는데(beat 7일 삭제 · 고아 wav · 좌초 회수 · DELETE), 삭제 대상 선정이
+#   틀리면 사용자의 회의 녹음이 사라진다. 되돌릴 수 없는 종류의 실수이므로 선정
+#   규칙은 DB·파일시스템 없이 단독으로 테스트할 수 있어야 한다.
+#
+#   `alias_key` 와 같은 이유로 이 함수들이 `app/` 에 있다: **api 와 worker 가 같은
+#   규칙을 써야 한다.** api 는 `D-n` 배지와 스트리밍 404 판정에, worker 의
+#   `cleanup.py` 는 실제 삭제 대상 선정에 쓴다. 두 곳이 어긋나면 화면에 `D-3` 이
+#   떠 있는 오디오가 이미 지워져 있는 상태가 생긴다. api 이미지는 `worker/` 를
+#   담지 않으므로(`api/Dockerfile` 은 `app` 만 COPY) 공유 지점은 여기뿐이다.
+
+_DAY_SEC = 24 * 3600
+
+
+def audio_days_left(audio_expires_at: datetime | None, now: datetime | None = None) -> int | None:
+    """오디오 잔여일(`D-n` 배지). 만료 시각을 모르면 None, 이미 지났으면 0.
+
+    올림(ceil)이다. 업로드 직후 `now = expires - 7일 + 몇 시간` 이므로 내림을 쓰면
+    올린 당일에 `D-6` 이 떠서 사용자가 하루를 손해 본 것처럼 읽는다.
+    """
+    if audio_expires_at is None:
+        return None
+    if now is None:
+        now = datetime.now(timezone.utc)
+    remaining = (audio_expires_at - now).total_seconds()
+    if remaining <= 0:
+        return 0
+    return int(-(-remaining // _DAY_SEC))  # ceil
+
+
+def is_audio_expired(
+    audio_key: str | None,
+    audio_deleted_at: datetime | None,
+    audio_expires_at: datetime | None,
+    now: datetime | None = None,
+) -> bool:
+    """이 회의의 원본 오디오를 지울 때가 되었는가 (PRD D9 "원본 7일 보관 후 자동 삭제").
+
+    네 가지를 모두 만족해야 참이다 — **하나라도 모르면 지우지 않는다.**
+      1. 아직 오디오가 있다(`audio_key`)
+      2. 이미 지워지지 않았다(`audio_deleted_at is None`)
+      3. 만료 시각을 안다(`audio_expires_at is not None`)
+      4. 그 시각이 지났다
+
+    3번이 특히 중요하다. 만료 시각이 비어 있는 행(수동으로 넣었거나 이전 스키마)을
+    "만료된 것으로 간주"하면 **업로드 직후의 녹음이 첫 beat 에 삭제된다.** 모르는
+    것은 지우지 않는 쪽으로 기운다.
+    """
+    if not audio_key or audio_deleted_at is not None or audio_expires_at is None:
+        return False
+    if now is None:
+        now = datetime.now(timezone.utc)
+    return audio_expires_at <= now
+
+
+def audio_available(audio_key: str | None, audio_deleted_at: datetime | None) -> bool:
+    """DB 만 보고 판단하는 오디오 존재 여부 (목록 배지용).
+
+    파일시스템까지 확인하지 않는다 — 목록 20행마다 stat 을 때릴 이유가 없다.
+    실제 재생 경로(`GET /api/meetings/{id}/audio`)는 파일 존재까지 확인하고 404 를
+    내므로, 이 값이 낙관적으로 틀려도 사용자는 안내 문구를 보게 된다.
+    """
+    return bool(audio_key) and audio_deleted_at is None
+
+
 class Meeting(Base):
     """회의 1건. 상태 머신의 주체이며 목록·폴링의 단일 진실 공급원이다."""
 

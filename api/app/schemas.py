@@ -46,7 +46,25 @@ class MeetingTagOut(BaseModel):
     status: str = "confirmed"
 
 
-class MeetingListItem(BaseModel):
+class AudioLifecycle(BaseModel):
+    """오디오 수명주기 (PRD D9 · 7단계). 목록·상세가 같은 필드를 쓴다.
+
+    `audio_days_left` 를 **서버가 계산해 내려 준다.** 브라우저가 만료 시각으로 직접
+    계산하면 PC 시계가 틀어진 만큼 `D-n` 이 어긋나고, 그 배지는 "언제 사라지는가"를
+    알리는 유일한 장치다. 삭제 판정(`worker/cleanup.py`)과 같은 순수 함수
+    (`app.models.audio_days_left`)를 쓰므로 화면과 실제 삭제가 어긋나지 않는다.
+    """
+
+    # 재생·재처리가 가능한가. 목록에서는 DB 만 보고(낙관적), 상세에서는 파일 존재까지 본다.
+    audio_available: bool = False
+    audio_expires_at: datetime | None = None
+    audio_deleted_at: datetime | None = None
+    # 남은 일수. 0 이면 다음 정리에서 지워진다. 만료 시각을 모르면 null.
+    audio_days_left: int | None = None
+    audio_bytes: int | None = None
+
+
+class MeetingListItem(AudioLifecycle):
     """목록 1행. 상태·진행률 표시에 필요한 값만."""
 
     id: int
@@ -61,6 +79,9 @@ class MeetingListItem(BaseModel):
     # QUEUED 일 때만 값이 있다 (PRD 6.2 "대기 n번째").
     queue_pos: int | None = None
     error: str | None = None
+    # 확인 완료 토글 (PRD 12장 · 7단계). 목록에서도 표시해 어떤 회의가 아직 검토
+    # 대기인지 한눈에 보이게 한다.
+    reviewed: bool = False
     created_at: datetime
     tags: list[MeetingTagOut] = Field(default_factory=list)
 
@@ -150,7 +171,7 @@ class TranscriptOut(BaseModel):
     segments: list[TranscriptSegment] = Field(default_factory=list)
 
 
-class MeetingDetail(BaseModel):
+class MeetingDetail(AudioLifecycle):
     """GET /api/meetings/{id} — 요약 + 전사 + 액션아이템 (PRD 12장).
 
     처리 중인 회의도 이 응답으로 열린다(`summary`/`transcript` 가 null). 상세 화면은
@@ -180,6 +201,36 @@ class MeetingDetail(BaseModel):
     transcript: TranscriptOut | None = None
     action_items: list[ActionItemOut] = Field(default_factory=list)
     tags: list[MeetingTagOut] = Field(default_factory=list)
+
+    # "요약만 재시도"를 걸 수 있는가 (PRD D11). 전사본이 있으면 오디오가 7일 만료로
+    # 사라진 뒤에도 가능하다 — 화면이 버튼을 켤지 끌지 판단하는 근거다.
+    can_resummarize: bool = False
+
+
+# ── 수명주기 조작 (7단계) ────────────────────────────────────────────────────
+
+
+class MeetingReviewPut(BaseModel):
+    """POST /api/meetings/{id}/review — 확인 완료 토글 (PRD 12장).
+
+    값을 주면 그 값으로 정하고, 비우면 **뒤집는다**. 화면은 토글 버튼 하나지만,
+    값을 명시할 수 있어야 같은 회의를 두 탭에서 열었을 때 의도한 상태로 맞출 수 있다.
+    """
+
+    reviewed: bool | None = None
+
+
+class MeetingReviewOut(BaseModel):
+    """확인 토글 응답. 상세 전체(전사본 수백 KB)를 다시 내리지 않는다."""
+
+    id: int
+    reviewed: bool
+
+
+class MeetingAudioOut(AudioLifecycle):
+    """DELETE /api/meetings/{id}/audio 응답. 갱신된 수명주기 상태만 돌려준다."""
+
+    id: int
 
 
 # ── 수정 (PATCH · 4단계) ─────────────────────────────────────────────────────

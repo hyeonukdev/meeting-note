@@ -1,28 +1,34 @@
 'use client';
 
 // 회의 상세 (4단계) — 핵심 요약 / 주요 논의 / 결정사항 / 액션아이템(담당자·기한) /
-// 다음 안건 / 기억해둘 점 / 전사본. 5단계에서 **태그**가 맨 위에 붙었다.
+// 다음 안건 / 기억해둘 점 / 전사본. 5단계에서 **태그**가 맨 위에 붙었고,
+// 7단계에서 **원본 재생 · 잔여일 배지 · 재시도 2버튼 · 확인 토글 · 삭제**가 붙었다.
 //
 // 두 엔드포인트를 나눠 쓴다: 본문은 `GET /api/meetings/{id}` 를 한 번, 진행 상황은
 // 경량 `GET /api/meetings/{id}/status` 를 2초마다(PRD 6.3). 전사본이 수백 KB 라
 // 상세 응답을 2초마다 다시 내리면 처리 중 회의 하나가 DB·네트워크를 계속 때린다.
 // 상태가 DONE/FAILED 가 되는 순간 본문을 한 번 더 받고 폴링을 멈춘다.
-//
-// 재시도·삭제·확인 버튼은 7단계에 이 화면에 붙는다.
 
 import Link from 'next/link';
-import { useParams } from 'next/navigation';
+import { useParams, useRouter } from 'next/navigation';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import {
   DETAIL_POLL_MS,
   STATUS_LABEL,
+  audioBadge,
+  deleteMeeting,
+  deleteMeetingAudio,
   fetchMeeting,
   fetchMeetingStatus,
   isActive,
   isTerminal,
   listTagCategories,
+  meetingAudioUrl,
   putMeetingTags,
+  reprocessMeeting,
+  resummarizeMeeting,
+  reviewMeeting,
 } from '../../../lib/api';
 
 function badgeKind(status) {
@@ -345,6 +351,144 @@ function TagSection({ tags, onSave, saving, error }) {
   );
 }
 
+/**
+ * 원본 오디오 재생 (7단계 · PRD 16장 수명주기).
+ *
+ * 기본 `<audio controls>` 하나다. 커스텀 플레이어를 만들지 않는다 — 재생·일시정지·
+ * 구간 이동은 브라우저 기본 컨트롤이 이미 하고, 그 편이 키보드·스크린리더 지원까지
+ * 공짜로 따라온다.
+ *
+ * **`src` 에 API URL 을 그대로 준다.** fetch 로 받아 Blob URL 을 만들면 120분 파일을
+ * 통째로 메모리에 올리고, 무엇보다 브라우저의 Range 탐색이 사라진다. 지금처럼 두면
+ * 브라우저가 `Range: bytes=…` 를 보내고 서버가 206 으로 필요한 구간만 준다.
+ *
+ * 오디오가 없으면 **플레이어 대신 안내 문구**다(인수기준). 없는 이유는 둘이라 문구를
+ * 나눈다 — 7일 경과·수동 삭제는 사용자가 아는 사실이고, 처리 중은 기다리면 되는 일이다.
+ */
+function AudioSection({ detail }) {
+  const badge = audioBadge(detail);
+  return (
+    <section className="card" aria-labelledby="sec-audio">
+      <div className="tag-section-head">
+        <h2 id="sec-audio" className="card-title">
+          원본 오디오
+        </h2>
+        {badge ? <span className={`badge badge-audio-${badge.tone}`}>{badge.text}</span> : null}
+      </div>
+
+      {detail.audio_available ? (
+        <>
+          {/* eslint-disable-next-line jsx-a11y/media-has-caption */}
+          <audio
+            className="audio-player"
+            controls
+            preload="metadata"
+            src={meetingAudioUrl(detail.id)}
+          >
+            이 브라우저는 오디오 재생을 지원하지 않습니다.
+          </audio>
+          <p className="hint">
+            업로드 후 7일이 지나면 원본은 자동으로 삭제되고 회의록 본문만 남습니다.
+            {detail.audio_days_left != null ? ` (${detail.audio_days_left}일 남음)` : ''}
+          </p>
+        </>
+      ) : detail.audio_deleted_at ? (
+        <p className="muted">
+          원본 오디오가 삭제되었습니다(보관 기간 7일 경과 또는 수동 삭제). 회의록 본문은
+          그대로 남아 있으며, 전사본이 있으면 &lsquo;요약만 재시도&rsquo;는 계속 쓸 수 있습니다.
+        </p>
+      ) : (
+        <p className="muted">재생할 수 있는 원본 오디오가 없습니다.</p>
+      )}
+    </section>
+  );
+}
+
+/**
+ * 수명주기 조작 (7단계 · PRD D9·D11 · 12장).
+ *
+ * 버튼 다섯 개가 한 줄에 있고 파괴적인 것 셋은 확인을 받는다. 특히 **재시도 두 개는
+ * 사람이 수정한 요약을 덮어쓸 수 있다** — 그 확인은 화면이 지어내지 않고 서버가 409 로
+ * 돌려준 문구를 그대로 띄운다(보호 규칙과 안내 문구가 같은 자리에 있어야 한 쪽만
+ * 낡지 않는다).
+ */
+function LifecycleActions({ detail, busy, message, error, onReview, onResummarize, onReprocess, onDeleteAudio, onDelete }) {
+  const running = isActive(detail.status);
+  return (
+    <section className="card" aria-labelledby="sec-actions-bar">
+      <h2 id="sec-actions-bar" className="card-title">
+        회의 관리
+      </h2>
+      <div className="actions">
+        <button
+          type="button"
+          className={detail.reviewed ? 'btn-mini is-on' : 'btn-mini'}
+          disabled={busy}
+          aria-pressed={detail.reviewed}
+          onClick={onReview}
+        >
+          {detail.reviewed ? '☑ 확인 완료' : '☐ 확인 완료로 표시'}
+        </button>
+
+        {/* 전사본이 있으면 오디오가 사라진 뒤에도 가능하다 (PRD D11). */}
+        <button
+          type="button"
+          className="btn-mini"
+          disabled={busy || running || !detail.can_resummarize}
+          title={
+            detail.can_resummarize
+              ? '저장된 전사본으로 요약만 다시 만듭니다 (3~5분)'
+              : '전사본이 없어 쓸 수 없습니다'
+          }
+          onClick={onResummarize}
+        >
+          요약만 재시도
+        </button>
+
+        <button
+          type="button"
+          className="btn-mini"
+          disabled={busy || running || !detail.audio_available}
+          title={
+            detail.audio_available
+              ? '원본부터 다시 처리합니다 (전사 포함 · 45~80분)'
+              : '원본 오디오가 없어 쓸 수 없습니다'
+          }
+          onClick={onReprocess}
+        >
+          전체 재처리
+        </button>
+
+        <button
+          type="button"
+          className="btn-mini btn-danger"
+          disabled={busy || running || !detail.audio_available}
+          onClick={onDeleteAudio}
+        >
+          오디오 삭제
+        </button>
+
+        <button
+          type="button"
+          className="btn-mini btn-danger"
+          disabled={busy || running}
+          onClick={onDelete}
+        >
+          회의 삭제
+        </button>
+      </div>
+
+      <p className="hint">
+        &lsquo;요약만 재시도&rsquo;는 전사(45~80분)를 재사용해 요약만 3~5분에 다시 만듭니다.
+        &lsquo;전체 재처리&rsquo;는 원본부터 다시 돌리므로 오래 걸립니다.
+        {running ? ' 처리가 끝난 뒤에 쓸 수 있습니다.' : ''}
+      </p>
+      {message ? <p className="hint">{message}</p> : null}
+      {error ? <p className="msg-error">{error}</p> : null}
+    </section>
+  );
+}
+
 /** 문자열 배열 섹션 (결정사항 / 다음 안건 / 기억해둘 점). */
 function ListSection({ title, items }) {
   return (
@@ -367,6 +511,7 @@ function ListSection({ title, items }) {
 
 export default function MeetingDetail() {
   const params = useParams();
+  const router = useRouter();
   const id = params?.id;
 
   const [detail, setDetail] = useState(null);
@@ -376,6 +521,11 @@ export default function MeetingDetail() {
   const [loaded, setLoaded] = useState(false);
   const [tagSaving, setTagSaving] = useState(false);
   const [tagError, setTagError] = useState('');
+  // 수명주기 조작(재시도·삭제·확인 토글) 진행 중 표시. 버튼을 한꺼번에 잠근다 —
+  // 삭제와 재시도가 겹치면 없는 회의에 큐잉하는 요청이 나간다.
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionMessage, setActionMessage] = useState('');
+  const [actionError, setActionError] = useState('');
   // 404 = 이 회의가 사라졌다. 폴링을 멈추는 유일한 비종단 사유다 — 그러지 않으면
   // 삭제된 회의를 2초마다 영원히 조회하면서 화면에는 옛 상태를 계속 보여 준다.
   const [gone, setGone] = useState(false);
@@ -405,6 +555,106 @@ export default function MeetingDetail() {
   useEffect(() => {
     if (id) load();
   }, [id, load]);
+
+  /**
+   * 수명주기 조작 한 곳 (7단계). 재시도·삭제·토글이 전부 이 함수를 지난다.
+   *
+   * **409 를 특별 취급한다.** 서버는 사람이 수정한 요약을 덮어쓰기 전에 409 + 확인
+   * 문구를 돌려준다. 그 문구로 확인 창을 띄우고, 승낙하면 `force` 를 실어 한 번만
+   * 다시 보낸다(무한 재시도로 번지지 않게 재귀하지 않는다).
+   */
+  const runAction = useCallback(
+    async (fn, { confirmText, after } = {}) => {
+      if (confirmText && typeof window !== 'undefined' && !window.confirm(confirmText)) return;
+      setActionBusy(true);
+      setActionError('');
+      setActionMessage('');
+      try {
+        let done = false;
+        try {
+          await fn(false);
+          done = true;
+        } catch (err) {
+          // 409 = 사람이 수정한 요약을 덮어쓰려 함. 서버 문구로 한 번 더 묻는다.
+          if (err.status !== 409 || typeof window === 'undefined' || !window.confirm(err.message)) {
+            throw err;
+          }
+        }
+        if (!done) await fn(true);
+        if (after) await after();
+      } catch (err) {
+        setActionError(err.message);
+      } finally {
+        setActionBusy(false);
+      }
+    },
+    [],
+  );
+
+  const onReview = useCallback(
+    () =>
+      runAction(async () => {
+        const next = await reviewMeeting(id);
+        setDetail((prev) => (prev ? { ...prev, reviewed: next.reviewed } : prev));
+        setActionMessage(next.reviewed ? '확인 완료로 표시했습니다.' : '확인 표시를 해제했습니다.');
+      }),
+    [id, runAction],
+  );
+
+  const onResummarize = useCallback(
+    () =>
+      runAction((force) => resummarizeMeeting(id, { force }), {
+        after: async () => {
+          setActionMessage('요약만 다시 만들고 있습니다. 보통 3~5분 걸립니다.');
+          await load();
+        },
+      }),
+    [id, load, runAction],
+  );
+
+  const onReprocess = useCallback(
+    () =>
+      runAction((force) => reprocessMeeting(id, { force }), {
+        confirmText:
+          '원본부터 다시 처리합니다. 전사가 포함되어 45~80분 걸릴 수 있습니다. 진행할까요?',
+        after: async () => {
+          setActionMessage('전체 재처리를 시작했습니다.');
+          await load();
+        },
+      }),
+    [id, load, runAction],
+  );
+
+  const onDeleteAudio = useCallback(
+    () =>
+      runAction(
+        async () => {
+          const next = await deleteMeetingAudio(id);
+          setDetail((prev) => (prev ? { ...prev, ...next } : prev));
+          setActionMessage('원본 오디오를 삭제했습니다. 회의록 본문은 그대로 남아 있습니다.');
+        },
+        {
+          confirmText:
+            '원본 오디오를 지웁니다. 되돌릴 수 없고, 이후에는 전체 재처리를 할 수 없습니다. 회의록 본문은 남습니다. 진행할까요?',
+        },
+      ),
+    [id, runAction],
+  );
+
+  const onDelete = useCallback(
+    () =>
+      runAction(
+        async () => {
+          await deleteMeeting(id);
+          router.push('/');
+        },
+        {
+          confirmText:
+            '이 회의를 통째로 지웁니다. 요약·전사본·오디오가 모두 사라지며 되돌릴 수 없습니다. 진행할까요?',
+        },
+      ),
+    [id, router, runAction],
+  );
 
   // 태그 저장은 갱신된 상세를 그대로 돌려받으므로 다시 조회하지 않는다.
   const saveTags = useCallback(
@@ -488,6 +738,13 @@ export default function MeetingDetail() {
           <span className={`badge badge-${badgeKind(status)}`}>
             {STATUS_LABEL[status] || status}
           </span>
+          {detail.reviewed ? <span className="badge badge-reviewed">확인 완료</span> : null}
+          {/* 오디오 잔여일 (PRD 16장). 목록과 같은 문구·같은 계산을 쓴다. */}
+          {audioBadge(detail) ? (
+            <span className={`badge badge-audio-${audioBadge(detail).tone}`}>
+              {audioBadge(detail).text}
+            </span>
+          ) : null}
           {progressText(live) ? (
             <span className="meeting-progress">{progressText(live)}</span>
           ) : null}
@@ -544,6 +801,20 @@ export default function MeetingDetail() {
         {live?.error ? <p className="msg-error">{live.error}</p> : null}
         {error ? <p className="msg-error">{error}</p> : null}
       </section>
+
+      <AudioSection detail={detail} />
+
+      <LifecycleActions
+        detail={detail}
+        busy={actionBusy}
+        message={actionMessage}
+        error={actionError}
+        onReview={onReview}
+        onResummarize={onResummarize}
+        onReprocess={onReprocess}
+        onDeleteAudio={onDeleteAudio}
+        onDelete={onDelete}
+      />
 
       <TagSection
         tags={detail.tags}
@@ -611,19 +882,22 @@ export default function MeetingDetail() {
               <p className="muted">액션 아이템이 없습니다.</p>
             )}
 
-            {/* 담당자 유실 가시화 (5단계). 비워진 이름을 조용히 버리지 않는다 —
-                그러면 사용자는 회의록에 담당자가 원래 없었다고 믿는다. 비우는 이유는
-                둘이다: 참석자 마스터에 없거나(5단계), **녹취록에 이름이 나오지
-                않거나**(6단계 최소 근거 검사). 앞엣것은 위 태그 섹션에 참석자
-                `suggested` 로도 올라와 승인 한 번이면 다음 재처리부터 붙는다.
-                뒤엣것은 근거가 없으므로 제안으로도 올리지 않는다 — 여기에만 남는다. */}
+            {/* 이름 유실 가시화 (5·7단계). 비워진 이름을 조용히 버리지 않는다 —
+                그러면 사용자는 회의록에 담당자가 원래 없었다고 믿는다. 제외 사유는
+                셋이다: 참석자 마스터에 없거나(5단계), 녹취록에 이름이 나오지
+                않거나(6단계 최소 근거 검사), **참석자 태그가 근거를 찾지 못해
+                폐기됐거나**(7단계 이월 — 제품·프로젝트는 `suggested` 로 남는데
+                참석자만 로그 한 줄로 사라지고 있었다).
+                첫째는 위 태그 섹션에 참석자 `suggested` 로도 올라와 승인 한 번이면
+                다음 재요약부터 붙는다. 나머지 둘은 근거가 없어 제안으로 올리지
+                않으므로 **여기가 유일한 노출 지점**이다. */}
             {summary.owner_dropped && summary.owner_dropped.length ? (
               <p className="msg-warn">
-                담당자 {summary.owner_dropped.length}건이 비워졌습니다(참석자 목록에 없거나
+                이름 {summary.owner_dropped.length}건이 제외되었습니다(참석자 목록에 없거나
                 녹취록에 이름이 나오지 않음):{' '}
                 {summary.owner_dropped.join(', ')}. 위 태그에서 승인하거나{' '}
-                <Link href="/settings/tags">태그 관리</Link>에서 참석자로 등록한 뒤 다시
-                요약하면 담당자가 채워집니다.
+                <Link href="/settings/tags">태그 관리</Link>에서 참석자로 등록한 뒤{' '}
+                &lsquo;요약만 재시도&rsquo;를 누르면 담당자·참석자가 채워집니다.
               </p>
             ) : null}
           </section>

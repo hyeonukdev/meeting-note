@@ -29,6 +29,25 @@ export function isTerminal(status) {
   return TERMINAL_STATUSES.includes(status);
 }
 
+/**
+ * 오디오 잔여일 배지 문구 (PRD D9 · 16장 "목록·상세에 오디오 잔여일 배지").
+ *
+ * 남은 일수는 **서버가 계산해 내려 준다**(`audio_days_left`). 브라우저가 만료 시각으로
+ * 직접 계산하면 PC 시계가 틀어진 만큼 어긋나는데, 이 배지는 "언제 사라지는가"를 알리는
+ * 유일한 장치다. 두 화면이 같은 말을 쓰도록 문구도 여기 한 곳에 둔다.
+ *
+ * @returns {?{text: string, tone: string}} 오디오가 아예 없었던 회의면 null.
+ */
+export function audioBadge(m) {
+  if (!m) return null;
+  if (m.audio_deleted_at) return { text: '오디오 삭제됨', tone: 'gone' };
+  if (!m.audio_available) return null;
+  const left = m.audio_days_left;
+  if (left == null) return { text: '오디오 있음', tone: 'ok' };
+  if (left <= 0) return { text: '오디오 오늘 삭제', tone: 'soon' };
+  return { text: `오디오 D-${left}`, tone: left <= 2 ? 'soon' : 'ok' };
+}
+
 export function isActive(status) {
   return !isTerminal(status);
 }
@@ -102,7 +121,27 @@ async function sendJson(path, method, body) {
 async function del(path) {
   const res = await fetch(`${API_BASE}${path}`, { method: 'DELETE' });
   if (!res.ok) throw await httpError(res);
-  return null;
+  // 204(본문 없음)와 200(갱신된 상태를 돌려주는 삭제)이 섞여 있다.
+  if (res.status === 204) return null;
+  const text = await res.text();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+/** 본문 없는 POST (재시도·토글). 쿼리스트링으로만 인자를 받는 엔드포인트용. */
+async function post(path, body) {
+  const res = await fetch(`${API_BASE}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!res.ok) throw await httpError(res);
+  if (res.status === 204) return null;
+  return res.json();
 }
 
 /**
@@ -196,6 +235,52 @@ export function fetchMeeting(id) {
  */
 export function patchMeeting(id, patch) {
   return sendJson(`/meetings/${id}`, 'PATCH', patch);
+}
+
+// ── 수명주기·재시도 (7단계 · PRD D9·D11) ──────────────────────────────────
+//
+// 재시도 두 개는 **사람이 수정한 요약을 덮어쓰기 전에 서버가 409 로 한 번 막는다.**
+// 화면은 그 409 의 문구로 확인 창을 띄우고, 승낙하면 `force=true` 로 다시 보낸다.
+// 확인 문구를 화면이 아니라 서버가 갖는 이유: 보호 규칙과 안내 문구가 같은 자리에
+// 있어야 한 쪽만 낡지 않는다.
+
+/** 요약만 재시도 (전사 재사용) → 202 {meeting_id, task_id}. `force` 없으면 409 가능. */
+export function resummarizeMeeting(id, { force = false } = {}) {
+  return post(`/meetings/${id}/resummarize?force=${force ? 'true' : 'false'}`);
+}
+
+/** 전체 재처리 (오디오 존재 시에만) → 202. 오디오가 없으면 409. */
+export function reprocessMeeting(id, { force = false } = {}) {
+  return post(`/meetings/${id}/reprocess?force=${force ? 'true' : 'false'}`);
+}
+
+/**
+ * 확인 완료 토글 → {id, reviewed}.
+ * @param {boolean} [reviewed] 주면 그 값으로, 비우면 서버가 뒤집는다.
+ */
+export function reviewMeeting(id, reviewed) {
+  return post(`/meetings/${id}/review`, reviewed === undefined ? {} : { reviewed });
+}
+
+/**
+ * 원본 오디오 URL (상세 화면 `<audio src>`).
+ *
+ * fetch 로 받아 Blob 을 만들지 않는다 — 그러면 120분 파일을 통째로 메모리에 올리고
+ * Range 탐색을 브라우저가 쓸 수 없게 된다. 엘리먼트에 URL 을 그대로 주면 브라우저가
+ * `Range` 로 필요한 구간만 받는다(서버가 206 으로 응답한다).
+ */
+export function meetingAudioUrl(id) {
+  return `${API_BASE}/meetings/${id}/audio`;
+}
+
+/** 오디오만 삭제 → 갱신된 수명주기 상태. 회의록 본문은 남는다. */
+export function deleteMeetingAudio(id) {
+  return del(`/meetings/${id}/audio`);
+}
+
+/** 회의 전체 삭제 → 204. 되돌릴 수 없다. */
+export function deleteMeeting(id) {
+  return del(`/meetings/${id}`);
 }
 
 // ── 태그 (5단계) ───────────────────────────────────────────────────────────

@@ -170,3 +170,53 @@ class TestAudioUploadCheck:
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             "보고서.docx",
         )
+
+
+# ── 7단계 이월: 비운 사유를 구분한다 ────────────────────────────────────────
+
+
+class TestDropReasons:
+    """`summarize.py` 의 로그가 사유와 무관하게 한 문구만 찍었다.
+
+    6단계 실측에서 마스터에 **있는** `지영` 에 `"참석자 마스터에 없어 비워진 담당자 …
+    (참석자 카테고리에 suggested 로 남긴다)"` 가 찍혔고, 실제로는 근거가 없어 비운
+    것이라 `tagging.apply_tags` 가 제안으로도 올리지 않는다. 로그가 사실도, 조치도
+    틀리게 말하고 있었다 — 운영 중 오진단을 부른다.
+    """
+
+    def test_reasons_are_separated(self):
+        from worker.summarize import (
+            DROP_NOT_GROUNDED,
+            DROP_NOT_IN_MASTER,
+            _dedupe_action_items,
+        )
+        from app.models import alias_key
+
+        reasons = {}
+        items = [
+            {"content": "a", "owner": "지영"},   # 마스터에 있지만 녹취록에 없다
+            {"content": "b", "owner": "철수"},   # 마스터에 아예 없다
+            {"content": "c", "owner": "데니스"},  # 정상
+        ]
+        out, dropped = _dedupe_action_items(
+            items,
+            ["지영", "데니스"],
+            None,
+            alias_key("데니스가 배포를 맡기로 했습니다"),
+            reasons_out=reasons,
+        )
+
+        assert sorted(dropped) == ["지영", "철수"]
+        assert reasons["지영"] == DROP_NOT_GROUNDED
+        assert reasons["철수"] == DROP_NOT_IN_MASTER
+        assert {i["content"]: i["owner"] for i in out}["c"] == "데니스"
+
+    def test_reasons_out_is_optional(self):
+        """기존 호출부는 그대로 — 반환 타입을 바꾸지 않았다."""
+        from worker.summarize import _dedupe_action_items
+
+        out, dropped = _dedupe_action_items(
+            [{"content": "a", "owner": "철수"}], ["지영"]
+        )
+        assert dropped == ["철수"]
+        assert out[0]["owner"] == ""

@@ -791,3 +791,48 @@ a.meeting-title:hover {
 .rec-overlay-box .hint {
   margin-top: 14px;
 }
+
+/* ── 수명주기 (7단계) ──────────────────────────────────────────────────────
+   목록·상세가 같은 배지를 쓴다. 새 색을 만들지 않고 기존 팔레트(--ok/--warn/
+   --text-faint)만 조합한다 — 배지가 색으로 말하는 것은 "급한가"뿐이다. */
+
+.badge-audio-ok {
+  color: var(--text-dim);
+  background: var(--surface-2);
+}
+
+/* D-2 이하 · 오늘 삭제 — 재처리하려면 지금 해야 한다는 신호. */
+.badge-audio-soon {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+.badge-audio-gone {
+  color: var(--text-faint);
+  border-style: dashed;
+}
+
+.badge-reviewed {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+
+/* 전사가 비어 정상 종료한 회의. 실패가 아니므로 --err 를 쓰지 않는다. */
+.badge-empty {
+  color: var(--warn);
+  border-color: var(--warn);
+  border-style: dashed;
+}
+
+/* 원본 재생기. 브라우저 기본 컨트롤을 쓰되 폭만 카드에 맞춘다. */
+.audio-player {
+  display: block;
+  width: 100%;
+  margin: 4px 0 10px;
+}
+
+/* 확인 완료 토글이 켜진 상태 (.btn-mini 위에 얹는다). */
+.btn-mini.is-on {
+  color: var(--ok);
+  border-color: var(--ok);
+}

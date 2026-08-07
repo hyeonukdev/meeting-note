@@ -8,11 +8,15 @@
 **DIARIZING(8단계)만 아직 없다.** `TRANSCRIBED` 는 종단 상태가 아니라 **PRD D11 의 재시도
 분기점**이다 — 전사(45~80분)와 요약(3~5분)의 비용 차가 20배 이상이라 한 트랜잭션으로
 묶는 것은 설계 결함이다. 그래서 전사가 끝나는 즉시 커밋하고(`TRANSCRIBED`), 요약이
-실패해도 전사는 살아 있게 한다. 요약만 다시 돌리는 버튼은 7단계다.
+실패해도 전사는 살아 있게 한다. 그 분기점을 쓰는 것이 7단계의 `resummarize` 태스크다
+(이 파일 맨 아래 — PRD 14장이 배정한 자리).
 
 **자동 재시도를 하지 않는다** (PRD D11). celery `retry` 를 쓰지 않고 실패 이유를
 `error` 에 남긴다. 같은 오디오는 같은 이유로 다시 실패하며 CPU/GPU 만 태운다. 재시도는
-사람이 7단계의 재처리 버튼으로 지시한다.
+사람이 상세 화면의 두 버튼("요약만 재시도"/"전체 재처리")으로 지시한다.
+
+일일 정리(beat)는 `worker/cleanup.py` 에 있고, 이 모듈이 그것을 import 해 등록한다 —
+celery 는 `-A worker.tasks` 로 이 파일만 찾기 때문이다.
 """
 
 from __future__ import annotations
@@ -24,7 +28,7 @@ from pathlib import Path
 from celery.signals import worker_ready
 from sqlalchemy import delete, select
 
-from app.celery_app import PROCESS_MEETING_TASK, celery_app
+from app.celery_app import PROCESS_MEETING_TASK, RESUMMARIZE_TASK, celery_app
 from app.config import AUDIO_DIR, LLM_MODEL, WHISPER_MODEL
 from app.db import SessionLocal, init_db
 from app.models import (
@@ -41,7 +45,17 @@ from app.models import (
     auto_title,
 )
 from worker.audio import AudioError, check_duration_limit, normalized_wav, probe_duration_sec
+
+# beat 태스크 등록 (PRD 5.2). celery 는 `-A worker.tasks` 로 이 모듈만 import 하므로,
+# 여기서 끌어오지 않으면 `worker.cleanup.daily_cleanup` 이 워커에 등록되지 않고
+# beat 가 보낸 메시지가 `NotRegistered` 로 버려진다. `cleanup` 은 이 모듈을 import
+# 하지 않으므로(app.celery_app 만 본다) 순환이 생기지 않는다.
+from worker import cleanup  # noqa: F401
 from worker.summarize import SummarizeError, SummaryResult, chunk, refine
+
+# 액션아이템 중복 판정에 쓰는 정규화. **요약 쪽과 같은 함수를 쓴다** — 두 곳이 다른
+# 정규화를 쓰면 "요약 안에서는 중복이 아닌데 저장에서는 중복"인 항목이 생긴다.
+from worker.summarize import _norm_key as norm_key
 from worker.tagging import (
     TagMaster,
     apply_tags,
@@ -240,42 +254,91 @@ def _store_summary(
 
     `summaries` 는 회의 1건당 1행(UNIQUE)이므로 재요약 시 새 행을 만들지 않고 덮는다.
     `action_items` 는 여러 행이라 **`source='llm'` 행만 지우고 새로 넣는다** — 사람이
-    추가·수정한 행(`source='human'`, 7단계 이후)을 재요약이 지우면 수정이 한 번에
-    사라진다. PRD 10.2 가 태그에 대해 정한 "`source=human` 우선" 규칙과 같은 원칙이다.
+    추가·수정한 행(`source='human'`)을 재요약이 지우면 수정이 한 번에 사라진다.
+    PRD 10.2 가 태그에 대해 정한 "`source=human` 우선" 규칙과 같은 원칙이다.
 
     `tags_existing`/`tags_new` 의 저장은 `_apply_auto_tags` 가 이 함수보다 **먼저**
     수행한다 — 태그는 상태가 아직 `SUMMARIZING` 일 때 붙어야 하고(PRD 6.2 "요약 + 자동
     태깅"), 제목 자동 생성이 그 결과를 읽기 때문이다.
+
+    ── 사람 수정 보호 (7단계 필수 이월, 4·5단계 judge 가 두 번 지적) ─────────────
+
+    예전에는 `row.edited = False` 를 **무조건** 실행했다. 태그에는 `source=human`
+    우선 규칙이 있는데 요약에는 아무 보호가 없었고, 6단계까지는 재요약 경로 자체가
+    없어 도달 불가였을 뿐이다. 7단계가 그 경로를 만든다.
+
+    보호 규칙: **기존 요약이 `edited=True` 면 본문을 덮지 않는다.** 사용자가 재시도를
+    지시하며 덮어쓰기에 동의한 경우, api 가 큐잉 직전에 `edited=False` 로 내려
+    (`routers/meetings.py` 의 `_clear_edit_guard`) 보호를 푼다 — **동의를 그 시점에
+    데이터로 기록하는 것**이 이 설계의 핵심이다. 워커에 `force` 플래그를 넘기지 않는
+    이유는 재배달(`acks_late`)로 같은 메시지가 다시 도착했을 때 옛 동의가 되살아나면
+    안 되기 때문이다.
     """
     row = session.scalar(select(Summary).where(Summary.meeting_id == meeting.id))
-    if row is None:
-        row = Summary(meeting_id=meeting.id)
-        session.add(row)
-    row.summary_md = result.summary_md
-    row.discussion = result.discussion
-    row.decisions = result.decisions
-    row.next_agenda = result.next_agenda
-    row.project_notes = result.project_notes
-    # 참석자 마스터에 붙이지 못해 비워진 담당자. 여기 남겨야 상세 API·화면이
-    # "N건이 비워졌다"를 보여 줄 수 있다(5단계 필수 이월 — 유실 가시화).
-    row.owner_dropped = result.dropped_owners or []
-    row.edited = False  # LLM 이 새로 쓴 내용이므로 "사람이 수정함" 표시를 되돌린다
+    protected = row is not None and row.edited
 
-    session.execute(
-        delete(ActionItem).where(
-            ActionItem.meeting_id == meeting.id, ActionItem.source == "llm"
+    if protected:
+        log.warning(
+            "meeting_id=%s 요약이 사람 수정본(edited=True)이라 덮어쓰지 않는다. "
+            "덮어쓰려면 상세 화면에서 재시도를 지시하라(그때 확인을 받는다).",
+            meeting.id,
         )
-    )
-    for item in result.action_items:
-        session.add(
-            ActionItem(
-                meeting_id=meeting.id,
-                content=item.get("content"),
-                owner=item.get("owner") or None,
-                due_date=item.get("due_date") or None,
-                source="llm",
+    else:
+        if row is None:
+            row = Summary(meeting_id=meeting.id)
+            session.add(row)
+        row.summary_md = result.summary_md
+        row.discussion = result.discussion
+        row.decisions = result.decisions
+        row.next_agenda = result.next_agenda
+        row.project_notes = result.project_notes
+        # 참석자 마스터에 붙이지 못해 비워진 담당자 + 근거를 찾지 못해 제외한 참석자.
+        # 여기 남겨야 상세 API·화면이 "N건이 제외됐다"를 보여 줄 수 있다(5·7단계 이월).
+        row.owner_dropped = result.dropped_owners or []
+        row.edited = False  # LLM 이 새로 쓴 내용이므로 "사람이 수정함" 표시를 되돌린다
+
+    if not protected:
+        session.execute(
+            delete(ActionItem).where(
+                ActionItem.meeting_id == meeting.id, ActionItem.source == "llm"
             )
         )
+        # **사람이 손댄 행과 같은 내용을 다시 넣지 않는다** (7단계 필수 이월).
+        #   `PATCH /api/meetings/{id}` 는 액션아이템 목록을 통째로 `source='human'` 으로
+        #   갈아 끼운다(부분 수정 API 가 없다 — 그것은 Phase 2). 그래서 재요약이
+        #   `llm` 행만 지우고 새로 넣으면 **같은 할 일이 human + llm 두 줄로 남는다.**
+        #   중복 판정 키는 요약 내부 중복 제거와 같은 (내용, 담당자)다.
+        human_keys = {
+            (norm_key(item.content or ""), norm_key(item.owner or ""))
+            for item in session.execute(
+                select(ActionItem).where(
+                    ActionItem.meeting_id == meeting.id, ActionItem.source == "human"
+                )
+            )
+            .scalars()
+            .all()
+        }
+        skipped = 0
+        for item in result.action_items:
+            key = (norm_key(item.get("content") or ""), norm_key(item.get("owner") or ""))
+            if key in human_keys:
+                skipped += 1
+                continue
+            session.add(
+                ActionItem(
+                    meeting_id=meeting.id,
+                    content=item.get("content"),
+                    owner=item.get("owner") or None,
+                    due_date=item.get("due_date") or None,
+                    source="llm",
+                )
+            )
+        if skipped:
+            log.info(
+                "meeting_id=%s 사람이 이미 가진 액션아이템 %d건은 다시 넣지 않는다",
+                meeting.id,
+                skipped,
+            )
 
     meeting.status = STATUS_DONE
     meeting.progress_pct = 100
@@ -306,9 +369,30 @@ def _apply_auto_tags(
         # 전사본을 함께 넘겨 **녹취록에 이름이 나오지 않은 참석자 태그를 버린다.**
         # 동적 enum 은 없는 이름을 지어내는 것만 막고, 마스터에 있는 이름을 근거 없이
         # 고르는 것은 막지 못한다(5단계 실측 — tagging.GROUNDED_CATEGORIES 주석).
+        #
+        # 폐기한 참석자는 `dropped_out` 으로 받아 **`dropped_owners` 와 같은 자리에
+        # 실어 보낸다**(7단계 이월 — 참석자 폐기가 로그 한 줄로만 남던 문제).
+        # `summaries.owner_dropped` → 상세 화면 배너라는 기존 가시화 경로를 그대로
+        # 쓰고 새 경로를 만들지 않는다. 배너 문구는 두 사유를 함께 설명한다.
+        dropped_participants: list[str] = []
         assignments = classify(
-            result.tags_existing, result.tags_new, master, transcript=transcript
+            result.tags_existing,
+            result.tags_new,
+            master,
+            transcript=transcript,
+            dropped_out=dropped_participants,
         )
+        for name in dropped_participants:
+            if name not in result.dropped_owners:
+                result.dropped_owners.append(name)
+        if dropped_participants:
+            log.warning(
+                "meeting_id=%s 근거를 찾지 못해 제외한 참석자 %d명: %s "
+                "(상세 화면에 노출한다)",
+                meeting.id,
+                len(dropped_participants),
+                dropped_participants,
+            )
         applied = apply_tags(
             session,
             meeting.id,
@@ -561,6 +645,95 @@ def process_meeting(self, meeting_id: int) -> dict:
     except Exception as exc:  # 전사·요약 실패 등 예상 밖의 오류
         log.exception("process_meeting 실패 meeting_id=%s", meeting_id)
         _fail(session, meeting_id, f"처리 중 오류가 발생했습니다: {exc}")
+        return {"meeting_id": meeting_id, "status": STATUS_FAILED, "reason": "unexpected"}
+    finally:
+        session.close()
+
+
+# 전사본이 없으면 요약만 재시도할 수 없다. api 가 먼저 걸러내지만(400), 큐에 들어간 뒤
+# 전사가 지워졌을 수도 있으므로 워커에서도 확인한다.
+NO_TRANSCRIPT_ERROR = (
+    "전사본이 없어 요약만 재시도할 수 없습니다. 원본 오디오가 남아 있으면 "
+    "'전체 재처리'를 사용해 주세요."
+)
+
+
+@celery_app.task(name=RESUMMARIZE_TASK, bind=True)
+def resummarize(self, meeting_id: int) -> dict:
+    """**요약만 재시도** — 저장된 전사본을 재사용한다 (PRD D11 · 12장).
+
+    전사(45~80분)와 요약(3~5분)의 비용 차가 20배 이상이라는 것이 D11 의 근거다.
+    이 태스크는 오디오를 만지지 않으므로 **7일이 지나 원본이 삭제된 회의에서도 동작한다**
+    — 그것이 "회의록 본문은 남는다"(D9)와 짝을 이루는 설계다.
+
+    사람 수정 보호: 사용자가 손본 요약을 덮어쓸지는 **api 가 큐잉 전에 확인**한다
+    (`routers/meetings.py`). 여기서는 확인하지 않는다 — 확인을 두 곳에 두면 한 곳이
+    낡는다.
+    """
+    session = SessionLocal()
+    try:
+        meeting = session.get(Meeting, meeting_id)
+        if meeting is None:
+            log.warning("resummarize: 레코드 없음 meeting_id=%s", meeting_id)
+            return {"meeting_id": meeting_id, "accepted": False, "reason": "not_found"}
+
+        # 재배달 방어 — `process_meeting` 과 같은 규칙(PRD D11 "자동 재시도 없음").
+        if meeting.status in (STATUS_DONE, STATUS_FAILED):
+            log.warning(
+                "resummarize: 이미 끝난 레코드(%s) — 재배달로 보고 건너뛴다 meeting_id=%s",
+                meeting.status,
+                meeting.id,
+            )
+            return {
+                "meeting_id": meeting.id,
+                "accepted": False,
+                "reason": f"already_{meeting.status.lower()}",
+            }
+
+        row = session.scalar(
+            select(Transcript).where(Transcript.meeting_id == meeting.id)
+        )
+        full_text = (row.full_text or "") if row is not None else ""
+        if not full_text.strip():
+            _fail(session, meeting_id, NO_TRANSCRIPT_ERROR)
+            return {"meeting_id": meeting_id, "status": STATUS_FAILED, "reason": "no_transcript"}
+
+        started = time.monotonic()
+        master = load_master(session)
+        log.info(
+            "RESUMMARIZE 시작 meeting_id=%s chars=%d (전사 재사용 — 오디오를 읽지 않는다)",
+            meeting.id,
+            len(full_text),
+        )
+
+        summary = _summarize_meeting(session, meeting, full_text, master)
+        _apply_auto_tags(session, meeting, summary, master, transcript=full_text)
+        # **proc_sec 을 건드리지 않는다(None).** 들어 있는 값은 전사 실측이고, 재요약
+        # 시간을 덮으면 9단계 ETA 계수 학습이 쓸 지배항이 사라진다(process_meeting 의
+        # 전사 재사용 분기와 같은 판단).
+        _store_summary(session, meeting, summary, None)
+
+        elapsed = time.monotonic() - started
+        log.info(
+            "DONE meeting_id=%s (요약만 재시도) 청크=%d %.1f초",
+            meeting.id,
+            summary.chunk_total,
+            elapsed,
+        )
+        return {
+            "meeting_id": meeting.id,
+            "status": STATUS_DONE,
+            "resummarized": True,
+            "chunks": summary.chunk_total,
+            "elapsed_sec": int(elapsed),
+        }
+    except SummarizeError as exc:
+        # 전사본은 그대로 남는다(PRD D11) — 다시 "요약만 재시도"를 누를 수 있다.
+        _fail(session, meeting_id, str(exc))
+        return {"meeting_id": meeting_id, "status": STATUS_FAILED, "reason": "summarize"}
+    except Exception as exc:
+        log.exception("resummarize 실패 meeting_id=%s", meeting_id)
+        _fail(session, meeting_id, f"요약 중 오류가 발생했습니다: {exc}")
         return {"meeting_id": meeting_id, "status": STATUS_FAILED, "reason": "unexpected"}
     finally:
         session.close()

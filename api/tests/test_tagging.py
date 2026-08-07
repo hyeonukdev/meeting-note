@@ -452,3 +452,58 @@ class TestInitialPrompt:
         prompt = build_initial_prompt(master)
         assert prompt is not None
         assert len(prompt) <= INITIAL_PROMPT_MAX_CHARS
+
+
+# ── 7단계 이월: 참석자 폐기의 흔적 ──────────────────────────────────────────
+
+
+class TestDroppedParticipantsAreVisible:
+    """`DROP_IF_UNGROUNDED`(참석자 폐기)가 로그 한 줄 말고는 흔적을 남기지 않았다.
+
+    제품·프로젝트는 `suggested` 로 사람 눈에 남는데 참석자만 조용히 사라진다.
+    **ASR 이 이름을 깨뜨리는 것이 관측된 환경**(`한글과컴퓨터` → `h5`)에서는 실제
+    참석자가 유실될 수 있고, 사용자는 그런 일이 있었다는 사실조차 알 수 없다.
+    """
+
+    def test_classify_reports_what_it_discarded(self, session):
+        cat = _category(session, CAT_PARTICIPANT, sort=10)
+        _option(session, cat, "지영")
+        _option(session, cat, "데니스")
+        master = load_master(session)
+
+        dropped = []
+        picked = classify(
+            [
+                {"category": CAT_PARTICIPANT, "value": "지영"},   # 전사본에 없다
+                {"category": CAT_PARTICIPANT, "value": "데니스"},  # 있다
+            ],
+            [],
+            master,
+            transcript="데니스가 배포 일정을 정리했습니다",
+            dropped_out=dropped,
+        )
+
+        assert [a.value for a in picked] == ["데니스"]
+        assert dropped == ["지영"], "폐기 사실이 호출자에게 전달되어야 한다"
+
+    def test_out_param_is_optional(self, session):
+        """기존 호출부(회귀 테스트 포함)는 그대로 동작한다 — 반환 타입을 바꾸지 않았다."""
+        cat = _category(session, CAT_PARTICIPANT, sort=10)
+        _option(session, cat, "지영")
+        master = load_master(session)
+        picked = classify(
+            [{"category": CAT_PARTICIPANT, "value": "지영"}], [], master,
+            transcript="아무도 이름을 부르지 않았다",
+        )
+        assert picked == []
+
+    def test_grounded_participants_are_not_reported(self, session):
+        cat = _category(session, CAT_PARTICIPANT, sort=10)
+        _option(session, cat, "데니스")
+        master = load_master(session)
+        dropped = []
+        classify(
+            [{"category": CAT_PARTICIPANT, "value": "데니스"}], [], master,
+            transcript="데니스가 말했다", dropped_out=dropped,
+        )
+        assert dropped == []

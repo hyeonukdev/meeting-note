@@ -927,11 +927,18 @@ def _aliases_of(owner: str, aliases: dict[str, str] | None) -> tuple[str, ...]:
     return tuple(key for key, canonical in aliases.items() if canonical == owner)
 
 
+# 담당자를 비운 사유. 로그·진단에서 둘을 구분하기 위한 상수다 — 사유가 다르면
+# 사람이 취해야 할 조치도 다르다(마스터 등록 vs. 녹취록 확인).
+DROP_NOT_IN_MASTER = "참석자 목록에 없음"
+DROP_NOT_GROUNDED = "녹취록에 이름이 나오지 않음"
+
+
 def _dedupe_action_items(
     items: list[dict],
     owners: list[str] | None,
     aliases: dict[str, str] | None = None,
     transcript_key: str | None = None,
+    reasons_out: dict[str, str] | None = None,
 ) -> tuple[list[dict], list[str]]:
     """액션 아이템 중복 제거 + owner 정규화·검증. `(정리된 목록, 비워진 담당자 원문)`.
 
@@ -969,14 +976,14 @@ def _dedupe_action_items(
         owner = resolve_owner(raw_owner, aliases)
         reason = ""
         if owner and allowed is not None and owner not in allowed:
-            reason = "참석자 목록에 없음"
+            reason = DROP_NOT_IN_MASTER
         elif owner and not is_grounded(
             owner, _aliases_of(owner, aliases), CAT_PARTICIPANT, transcript_key
         ):
             # 마스터에 있어도 녹취록에 이름이 없으면 담당자로 쓰지 않는다. 참석자
             # **태그**에는 이미 같은 규칙이 걸려 있었고(5단계), 일이 배정되는 쪽만
             # 통과하던 비대칭을 여기서 닫는다.
-            reason = "녹취록에 이름이 나오지 않음"
+            reason = DROP_NOT_GROUNDED
         if reason:
             log.warning(
                 "담당자를 비웁니다(%s): %r (원문 %r)", reason, owner, raw_owner
@@ -986,6 +993,8 @@ def _dedupe_action_items(
             if owner not in dropped_seen:
                 dropped_seen.add(owner)
                 dropped.append(owner)
+                if reasons_out is not None:
+                    reasons_out[owner] = reason
             owner = ""
         due = _clean_text(item.get("due_date"))
         key = (_norm_key(content), _norm_key(owner))
@@ -1182,11 +1191,13 @@ def refine(
         if on_chunk is not None:
             on_chunk(idx, total, elapsed)
 
+    drop_reasons: dict[str, str] = {}
     action_items, dropped_owners = _dedupe_action_items(
         collected_actions,
         owners,
         owner_aliases,
         alias_key(transcript) if transcript else None,
+        reasons_out=drop_reasons,
     )
     result = SummaryResult(
         # 비문자열 방어 — 목록형은 `_as_list` 가 막는데 이 필드만 맨손이었다.
@@ -1219,12 +1230,42 @@ def refine(
         len(result.tags_new),
         len(result.dropped_owners),
     )
+    # **비운 사유를 구분해 찍는다** (7단계 필수 이월).
+    #
+    #   예전에는 사유와 무관하게 `"참석자 마스터에 없어 비워진 담당자 … (참석자
+    #   카테고리에 suggested 로 남긴다)"` 한 줄만 나갔다. 6단계 실측에서 마스터에
+    #   **있는** `지영` 에 그 문구가 찍혔고, 실제로는 근거가 없어서 비운 것이라
+    #   `tagging.apply_tags` 가 제안으로도 올리지 않는다. 로그가 두 가지를 다 틀리게
+    #   말하고 있었던 셈이라 운영 중 오진단을 부른다.
+    #
+    #   조치가 다르기 때문에 구분이 필요하다:
+    #     마스터에 없음  → 참석자 제안으로 올라간다. 승인 한 번이면 다음부터 붙는다.
+    #     근거 없음      → 제안으로도 올리지 않는다. 녹취록을 확인해야 한다.
     if result.dropped_owners:
-        log.warning(
-            "참석자 마스터에 없어 비워진 담당자 %d건: %s (참석자 카테고리에 suggested 로 남긴다)",
-            len(result.dropped_owners),
-            result.dropped_owners,
-        )
+        not_in_master = [
+            name
+            for name in result.dropped_owners
+            if drop_reasons.get(name) == DROP_NOT_IN_MASTER
+        ]
+        ungrounded = [
+            name
+            for name in result.dropped_owners
+            if drop_reasons.get(name) == DROP_NOT_GROUNDED
+        ]
+        if not_in_master:
+            log.warning(
+                "참석자 마스터에 없어 비운 담당자 %d건: %s "
+                "(참석자 카테고리에 suggested 로 올린다 — 승인하면 다음 요약부터 붙는다)",
+                len(not_in_master),
+                not_in_master,
+            )
+        if ungrounded:
+            log.warning(
+                "녹취록에 이름이 나오지 않아 비운 담당자 %d건: %s "
+                "(제안으로도 올리지 않는다 — 상세 화면 배너에만 남는다)",
+                len(ungrounded),
+                ungrounded,
+            )
     return result
 
 
