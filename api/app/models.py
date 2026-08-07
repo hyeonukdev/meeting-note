@@ -181,6 +181,48 @@ def auto_title(day: date, meeting_type: str | None = None) -> str:
     return f"{day.isoformat()} {label}"
 
 
+# ── 업로드 형식 (PRD 12장) ───────────────────────────────────────────────────
+#
+#   오디오가 아닌 파일이 202 로 접수되면 45~80분짜리 큐를 한 바퀴 돌고 나서야 워커의
+#   ffmpeg 가 FAILED 를 낸다(5단계 spec-reviewer 지적). 업로드 시점에 한 번 걸러
+#   그 왕복을 없앤다.
+#
+#   **관대하게 판정한다.** 이 검사의 목적은 `.pdf`·`.txt` 오선택을 되돌려 주는 것이지
+#   형식을 심사하는 것이 아니다 — 실제 컨테이너 판별은 ffmpeg 가 내용으로 한다.
+#   그래서 (1) `audio/*`·`video/*` 는 전부 통과시키고(파라미터가 붙은
+#   `audio/webm;codecs=opus` 포함 — MediaRecorder 가 이 형태로 보낸다),
+#   (2) 브라우저·도구가 형식을 모를 때 쓰는 일반 타입도 통과시키며,
+#   (3) 타입이 엉뚱해도 **확장자가 오디오면** 통과시킨다.
+#   판정 함수가 `app/` 에 있는 이유는 `alias_key` 와 같다: api 가 쓰고 worker 컨테이너
+#   에서 회귀 테스트가 검증하는데, worker 이미지에는 fastapi 가 없다.
+AUDIO_UPLOAD_MIME_PREFIXES = ("audio/", "video/")
+
+# 내용을 모를 때 브라우저·curl·프록시가 붙이는 타입. 막으면 정상 업로드가 막힌다.
+GENERIC_UPLOAD_MIME_TYPES = (
+    "",
+    "application/octet-stream",
+    "binary/octet-stream",
+    "application/ogg",
+    "application/x-ogg",
+    "application/mp4",
+)
+
+# 확장자 폴백. ffmpeg 가 읽을 수 있는 흔한 오디오·영상 컨테이너.
+AUDIO_UPLOAD_EXTENSIONS = (
+    "webm", "wav", "m4a", "mp3", "ogg", "oga", "opus", "flac", "aac", "wma",
+    "amr", "3gp", "mp4", "mov", "mkv", "mpga", "caf", "aiff", "aif",
+)
+
+
+def is_audio_upload(content_type, filename=None) -> bool:
+    """오디오로 볼 수 있는 업로드인가 (위 주석의 관대한 3단 판정)."""
+    mime = str(content_type or "").split(";")[0].strip().lower()
+    if mime.startswith(AUDIO_UPLOAD_MIME_PREFIXES) or mime in GENERIC_UPLOAD_MIME_TYPES:
+        return True
+    _, _, ext = str(filename or "").rpartition(".")
+    return ext.strip().lower() in AUDIO_UPLOAD_EXTENSIONS
+
+
 class Meeting(Base):
     """회의 1건. 상태 머신의 주체이며 목록·폴링의 단일 진실 공급원이다."""
 

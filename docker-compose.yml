@@ -90,7 +90,16 @@ services:
       valkey: { condition: service_started }
 
   web:
-    build: { context: ./web, dockerfile: Dockerfile }
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+      # 녹음 상한·경고 시점(PRD 13.4·6단계)은 **빌드 시점**에 클라이언트 번들로 박힌다.
+      # NEXT_PUBLIC_* 는 런타임 environment 로는 브라우저에 닿지 않으므로 build args 로
+      # 넘긴다. .env 값을 바꾸면 `docker compose up -d --build web` 로 다시 빌드해야 한다.
+      args:
+        NEXT_PUBLIC_MAX_RECORD_MINUTES: ${MAX_RECORD_MINUTES:-60}
+        NEXT_PUBLIC_MAX_EXTENSIONS: ${MAX_EXTENSIONS:-1}
+        NEXT_PUBLIC_WARN_BEFORE_MINUTES: ${WARN_BEFORE_MINUTES:-5}
     environment:
       NEXT_PUBLIC_API_BASE: /api                  # 동일 오리진 → CORS 불필요
     # 호스트 포트 노출 없음 (Caddy 뒤에만 존재)

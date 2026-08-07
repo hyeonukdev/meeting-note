@@ -50,6 +50,21 @@ enum 을 강제해도 모델이 항상 정확한 표기를 주지는 않고(4단
 그리고 그럼에도 되돌리지 못한 담당자는 **세지 않고 버리지 않는다.** `SummaryResult.
 dropped_owners` 로 올려 보내 API·UI 가 "N건이 비워졌다"를 보여 준다. 조용히 사라지는 것이
 4단계 심사가 지목한 결함 자체였다.
+
+6단계에서 닫은 것 — owner 에도 **최소 근거 규칙**
+────────────────────────────────────────────────────────────────────────────────
+5단계는 태그에만 근거 검사를 걸었다. 그 결과 **참석자 태그는 녹취록에 이름이 없으면
+폐기되는데, 같은 사람에게 일이 배정되는 것은 통과하는** 비대칭이 남았다 —
+`민수` 가 전사본에 0회 등장해도 참석자 마스터에 있으면 `owner=민수` 가 그대로 저장된다.
+동적 enum 은 "없는 이름을 지어내기"만 막고 "있는 이름을 근거 없이 고르기"는 막지 못한다
+(5단계 실측: 모델이 마스터의 이름을 그대로 참석자로 붙였다).
+
+그래서 `_dedupe_action_items` 가 enum 비교 뒤에 `worker.tagging.is_grounded` 를 한 번 더
+건다. 검사 규칙을 여기에 다시 쓰지 않고 **태그와 같은 함수를 부른다** — 두 곳이 다른
+규칙을 쓰면 "태그에서는 버려졌는데 담당자로는 남은 이름"이 다시 생긴다. 통과하지 못한
+이름은 새 경로를 만들지 않고 기존 `dropped_owners` 로 보낸다(→ `summaries.owner_dropped`
+→ 상세 화면 배너). 근거가 없으므로 `apply_tags` 의 같은 검사가 참석자 제안으로도 올리지
+않는다 — 사람 눈에는 보이되 마스터는 오염되지 않는다.
 """
 
 from __future__ import annotations
@@ -67,7 +82,11 @@ from app.config import LLM_MODEL, LLM_TIMEOUT_SEC, OLLAMA_URL
 
 # 대조 키는 api·worker 가 공유해야 하므로 `app/` 에 있다 (그쪽 주석 참조).
 # 이 모듈은 여전히 DB·celery 를 모른다 — `app.models` 에서 가져오는 것은 순수 함수 하나뿐이다.
-from app.models import alias_key, strip_invisible
+from app.models import CAT_PARTICIPANT, alias_key, strip_invisible
+
+# 최소 근거 검사는 태그와 **같은 함수**를 쓴다(위 6단계 주석). `worker.tagging` 의
+# 순수 함수 하나만 가져오며, 그쪽은 이 모듈을 import 하지 않으므로 순환이 없다.
+from worker.tagging import is_grounded
 
 log = logging.getLogger("meetingnote.worker.summarize")
 
@@ -455,10 +474,17 @@ _INSTRUCTIONS = """너는 한국어 회의 녹취록을 회의록으로 정리�
 5. "화자 1", "발화자 A" 같은 라벨이나 그것을 가리키는 표현을 본문에 쓰지 않는다.
    녹취록에 화자 구분이 없으므로 누가 말했는지 단정하면 사실이 아닌 회의록이 된다.
 6. 전사 오류로 뜻이 통하지 않는 구간은 무시한다. 억지로 해석하지 않는다.
-   - "예를 들어", "가정해서" 뒤에 나온 회사·제품·인명을 실제 사례로 서술하지 않는다.
+   **이 규칙은 summary_md·discussion·decisions·action_items·next_agenda·project_notes
+   모든 필드에 똑같이 적용된다. discussion.detail 도 예외가 아니다.**
+   - "예를 들어", "가정해서", "~라고 치면" 뒤에 나온 회사·제품·인명을 실제 사례로
+     서술하지 않는다. 설명을 위한 비유를 "그 사례를 들었음", "그 사례를 참고했음"처럼
+     회의에서 실제로 다룬 일인 것처럼 적지 않는다.
    - 녹취록이 문장 중간에 끊겼거나 설명이 미완인 부분은 결론을 스스로 채우지 않는다.
    - 오인식으로 의심되는 고유명사는 괄호 표기로 확정하지 말고 일반명사로 적는다.
      ("h5 회사" → "국내 오피스 프로그램 회사")
+   - **괄호로 실제 이름을 보충하지 않는다.** "(한컴)", "(H5)", "(스타크래프트)" 처럼
+     괄호를 덧붙이는 표기 자체를 쓰지 않는다. 화자가 "h 모 회사"처럼 일부러 이름을
+     흐려 말했으면 흐린 채로 적는다 — 괄호로 복원하면 추측이 사실처럼 읽힌다.
 7. 모든 값은 **한글과 숫자로** 쓴다. 한자·중국어·영문 문장을 섞지 않는다
    (고유명사의 원표기는 예외 — "PathQuant", "Jira" 처럼 그 이름 자체인 경우만).
    - "관리 경험"을 "管理经验"으로 적는 식의 혼용을 하지 않는다.
@@ -890,23 +916,43 @@ def _dedupe_discussion(items: list[dict]) -> list[dict]:
     return out
 
 
+def _aliases_of(owner: str, aliases: dict[str, str] | None) -> tuple[str, ...]:
+    """이 담당자에게 등록된 별칭 키들. 근거 검사가 `민수` 대신 `김민수` 도 보게 한다.
+
+    `aliases` 는 `{alias_key(별칭): 정식값}` 이므로 값으로 역인덱스를 만든다. 키는 이미
+    `alias_key` 를 거친 문자열이고 그 함수는 멱등이라 그대로 다시 넘겨도 안전하다.
+    """
+    if not aliases:
+        return ()
+    return tuple(key for key, canonical in aliases.items() if canonical == owner)
+
+
 def _dedupe_action_items(
     items: list[dict],
     owners: list[str] | None,
     aliases: dict[str, str] | None = None,
+    transcript_key: str | None = None,
 ) -> tuple[list[dict], list[str]]:
     """액션 아이템 중복 제거 + owner 정규화·검증. `(정리된 목록, 비워진 담당자 원문)`.
 
     키는 (내용, 담당자)다. 같은 내용을 두 사람이 맡는 경우가 실제로 있으므로 내용만으로
     합치지 않는다.
 
-    담당자 처리 순서는 **별칭 → 존칭 제거 → enum 비교**다(`resolve_owner` 가 앞 둘,
-    여기가 마지막). `/api/generate` 의 enum 이 이미 문법으로 막지만, 담당자 환각은
-    PRD 16장 인수기준 항목이라 스키마 강제에만 의존하지 않는다.
+    담당자 처리 순서는 **별칭 → 존칭 제거 → enum 비교 → 최소 근거 검사**다
+    (`resolve_owner` 가 앞 둘, 여기가 뒤 둘). `/api/generate` 의 enum 이 이미 문법으로
+    막지만, 담당자 환각은 PRD 16장 인수기준 항목이라 스키마 강제에만 의존하지 않는다.
+
+    Args:
+        transcript_key: `alias_key(전사본)`. 주면 **녹취록에 이름이 등장하지 않는
+            담당자를 비운다**(6단계 이월 필수 항목 — 위 모듈 주석). 주지 않으면
+            판단하지 않는다: 모르는 것을 아니라고 말하지 않는다(`tagging.is_grounded`
+            와 같은 규칙).
 
     되돌리지 못한 이름은 빈 문자열로 만들되 **원문을 모아서 함께 돌려준다.** 호출자가
     그것을 저장·표시하고(유실 가시화), 참석자 마스터에 `suggested` 로 올려 사람이 승인
-    한 번으로 다음 재처리부터 유실이 사라지게 한다.
+    한 번으로 다음 재처리부터 유실이 사라지게 한다. 단 **근거가 없어 비운 이름은**
+    `apply_tags` 의 같은 검사에 다시 걸려 제안으로도 올라가지 않는다 — 배너에는 보이되
+    마스터는 오염되지 않는다.
     """
     allowed = {name.strip() for name in owners} if owners else None
     seen: set[tuple[str, str]] = set()
@@ -921,9 +967,19 @@ def _dedupe_action_items(
             continue
         raw_owner = _clean_text(item.get("owner"))
         owner = resolve_owner(raw_owner, aliases)
-        if allowed is not None and owner and owner not in allowed:
+        reason = ""
+        if owner and allowed is not None and owner not in allowed:
+            reason = "참석자 목록에 없음"
+        elif owner and not is_grounded(
+            owner, _aliases_of(owner, aliases), CAT_PARTICIPANT, transcript_key
+        ):
+            # 마스터에 있어도 녹취록에 이름이 없으면 담당자로 쓰지 않는다. 참석자
+            # **태그**에는 이미 같은 규칙이 걸려 있었고(5단계), 일이 배정되는 쪽만
+            # 통과하던 비대칭을 여기서 닫는다.
+            reason = "녹취록에 이름이 나오지 않음"
+        if reason:
             log.warning(
-                "참석자 목록에 없는 담당자를 비웁니다: %r (원문 %r)", owner, raw_owner
+                "담당자를 비웁니다(%s): %r (원문 %r)", reason, owner, raw_owner
             )
             # 원문 그대로가 아니라 **정규화 결과**를 남긴다. `민수님` 이 아니라 `민수` 를
             # 참석자 마스터에 제안해야 승인 한 번으로 다음부터 붙는다.
@@ -994,6 +1050,7 @@ def refine(
     owners: list[str] | None = None,
     owner_aliases: dict[str, str] | None = None,
     tag_options: dict[str, list[str]] | None = None,
+    transcript: str | None = None,
     on_chunk: ChunkCallback | None = None,
     generate: GenerateFn | None = None,
 ) -> SummaryResult:
@@ -1022,6 +1079,9 @@ def refine(
             enum 비교 **전에** 흡수된다.
         tag_options: `{카테고리명: [항목값…]}`. 프롬프트 나열 + `tags_existing` 의
             카테고리·값 동적 enum 재료 (PRD 9.4).
+        transcript: 전사본 전체. 주면 `action_items[].owner` 에 **최소 근거 검사**를
+            건다(6단계 — 위 모듈 주석). 청크를 이어 붙이면 오버랩이 겹치므로 원문을
+            그대로 받는다. 주지 않으면 검사하지 않는다.
         on_chunk: `(k, m, 이 청크 소요초)`. 청크가 끝날 때마다 부른다 — 호출자가 여기서
             `chunk_done` 을 커밋한다. 요약 진행률은 `청크 k/m` 이므로(PRD 6.3) 전사처럼
             시간 기반 스로틀이 필요 없다. 청크당 수십 초~수 분이라 커밋도 그만큼만 일어난다.
@@ -1123,7 +1183,10 @@ def refine(
             on_chunk(idx, total, elapsed)
 
     action_items, dropped_owners = _dedupe_action_items(
-        collected_actions, owners, owner_aliases
+        collected_actions,
+        owners,
+        owner_aliases,
+        alias_key(transcript) if transcript else None,
     )
     result = SummaryResult(
         # 비문자열 방어 — 목록형은 `_as_list` 가 막는데 이 필드만 맨손이었다.
@@ -1174,7 +1237,10 @@ def summarize(
     on_chunk: ChunkCallback | None = None,
     generate: GenerateFn | None = None,
 ) -> SummaryResult:
-    """전사본 → 요약. `chunk()` + `refine()` 을 이어 붙인 편의 함수."""
+    """전사본 → 요약. `chunk()` + `refine()` 을 이어 붙인 편의 함수.
+
+    전사본을 손에 들고 있으므로 owner 근거 검사(`refine(transcript=…)`)도 함께 켠다.
+    """
     chunks = chunk(text)
     log.info(
         "청킹 완료 chars=%d chunks=%d (목표 %d자 / 오버랩 %d자)",
@@ -1188,6 +1254,7 @@ def summarize(
         owners=owners,
         owner_aliases=owner_aliases,
         tag_options=tag_options,
+        transcript=text,
         on_chunk=on_chunk,
         generate=generate,
     )

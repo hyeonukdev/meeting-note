@@ -611,13 +611,16 @@ export default function MeetingDetail() {
               <p className="muted">액션 아이템이 없습니다.</p>
             )}
 
-            {/* 담당자 유실 가시화 (5단계). 참석자 마스터에 없어 비워진 이름을 조용히
-                버리지 않는다 — 그러면 사용자는 회의록에 담당자가 원래 없었다고 믿는다.
-                같은 이름이 위 태그 섹션에 참석자 `suggested` 로도 올라오므로, 승인
-                한 번이면 다음 재처리부터 담당자가 붙는다. */}
+            {/* 담당자 유실 가시화 (5단계). 비워진 이름을 조용히 버리지 않는다 —
+                그러면 사용자는 회의록에 담당자가 원래 없었다고 믿는다. 비우는 이유는
+                둘이다: 참석자 마스터에 없거나(5단계), **녹취록에 이름이 나오지
+                않거나**(6단계 최소 근거 검사). 앞엣것은 위 태그 섹션에 참석자
+                `suggested` 로도 올라와 승인 한 번이면 다음 재처리부터 붙는다.
+                뒤엣것은 근거가 없으므로 제안으로도 올리지 않는다 — 여기에만 남는다. */}
             {summary.owner_dropped && summary.owner_dropped.length ? (
               <p className="msg-warn">
-                담당자 {summary.owner_dropped.length}건이 참석자 목록에 없어 비워졌습니다:{' '}
+                담당자 {summary.owner_dropped.length}건이 비워졌습니다(참석자 목록에 없거나
+                녹취록에 이름이 나오지 않음):{' '}
                 {summary.owner_dropped.join(', ')}. 위 태그에서 승인하거나{' '}
                 <Link href="/settings/tags">태그 관리</Link>에서 참석자로 등록한 뒤 다시
                 요약하면 담당자가 채워집니다.

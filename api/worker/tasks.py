@@ -225,6 +225,10 @@ def _summarize_meeting(
         owners=master.owners or None,
         owner_aliases=master.owner_aliases or None,
         tag_options=tag_options or None,
+        # 전사본을 넘겨 **담당자에도 최소 근거 검사**를 건다(6단계 이월 필수 항목).
+        # 참석자 태그는 근거가 없으면 폐기되는데 같은 사람에게 일이 배정되는 것은
+        # 통과하던 비대칭을 닫는다. 검사 규칙은 태그와 같은 함수를 쓴다.
+        transcript=full_text,
         on_chunk=on_chunk,
     )
 

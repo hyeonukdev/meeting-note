@@ -52,6 +52,7 @@ from app.models import (
     Transcript,
     alias_key,
     auto_title,
+    is_audio_upload,
     today_kst,
 )
 from app.schemas import (
@@ -425,7 +426,20 @@ def create_meeting(
     오디오 길이 125분 상한(PRD 12장)은 **여기서 검사하지 않는다.** ffprobe 가 필요하고
     api 이미지에는 ffmpeg 가 없다(경량 유지). 3단계 worker/audio.py 가 정규화 직전에
     길이를 재서 초과 시 FAILED 로 떨군다.
+
+    반면 **형식은 여기서 한 번 본다**(`is_audio_upload`). 오디오가 아닌 파일을 202 로
+    받으면 큐를 한 바퀴 돈 뒤에야 워커에서 FAILED 가 되는데, 그 왕복은 사용자에게
+    "올렸는데 한참 뒤에 실패했다"로 보인다. 판정은 관대하다 — `app/models.py` 주석 참조.
     """
+    if not is_audio_upload(audio.content_type, audio.filename):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"오디오 파일이 아닙니다(형식 {audio.content_type or '알 수 없음'}). "
+                "녹음 파일(webm·wav·m4a·mp3·ogg 등)을 올려 주세요."
+            ),
+        )
+
     draft = _parse_tags_draft(tags_draft)
 
     now = datetime.now(timezone.utc)
