@@ -31,3 +31,7 @@
 web/node_modules/
 web/tests/build/
 web/.next/
+
+# 게이트/벤치 로그는 사내 정보를 담고 있어 공개 저장소에 올리지 않는다.
+# 전체 이력은 로컬 archive/full-history 브랜치에 보존되어 있다.
+docs/
